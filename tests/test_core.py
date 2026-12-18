@@ -4,8 +4,8 @@ import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 
-from ooxmeta.config import AppConfig
-from ooxmeta.core import inspect_file, process_file
+from ooxmeta.config import AppConfig, get_config_path
+from ooxmeta.core import generate_dates, inspect_file, process_file
 
 
 REALISTIC_SETTINGS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -213,7 +213,6 @@ class TestOoxMetaCore(unittest.TestCase):
         meta = inspect_file(src)
         self.assertEqual(meta.creator, "Inplace User")
 
-
     def test_child_scoped_namespaces_in_core_xml(self):
         p = self.base / "child_ns.xlsx"
         child_ns_core = (
@@ -221,7 +220,7 @@ class TestOoxMetaCore(unittest.TestCase):
             '<dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">openpyxl</dc:creator>'
             '<dcterms:created xmlns:dcterms="http://purl.org/dc/terms/" '
             'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="dcterms:W3CDTF">2026-01-01T00:00:00Z</dcterms:created>'
-            '</cp:coreProperties>'
+            "</cp:coreProperties>"
         )
         with zipfile.ZipFile(p, "w") as z:
             z.writestr("[Content_Types].xml", CONTENT_TYPES_BASE)
@@ -243,6 +242,26 @@ class TestOoxMetaCore(unittest.TestCase):
         meta = inspect_file(res.output)
         self.assertEqual(meta.creator, "Timur")
         self.assertEqual(meta.last_modified_by, "Timur")
+
+    def test_strict_date_validation(self):
+        with self.assertRaises(ValueError):
+            generate_dates(AppConfig(date_mode="random", hour_start=10, hour_end=53))
+        with self.assertRaises(ValueError):
+            generate_dates(AppConfig(date_mode="random", hour_start=20, hour_end=10))
+        with self.assertRaises(ValueError):
+            generate_dates(AppConfig(date_mode="random", days_ago_min=5, days_ago_max=2))
+        with self.assertRaises(ValueError):
+            generate_dates(AppConfig(date_mode="random", days_ago_min=-1, days_ago_max=2))
+
+    def test_config_save_and_load_in_nested_dir(self):
+        cfg_file = self.base / "nested" / "ooxmeta" / "config.json"
+        cfg = AppConfig(author="Test Author", hour_start=9, hour_end=21)
+        cfg.save(cfg_file)
+        self.assertTrue(cfg_file.is_file())
+        loaded = AppConfig.load(cfg_file)
+        self.assertEqual(loaded.author, "Test Author")
+        self.assertEqual(loaded.hour_start, 9)
+        self.assertEqual(get_config_path().parent.name, "ooxmeta")
 
 
 if __name__ == "__main__":

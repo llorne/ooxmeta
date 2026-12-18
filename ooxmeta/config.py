@@ -5,15 +5,31 @@ from pathlib import Path
 import sys
 
 
-def get_app_dir() -> Path:
-    """Return directory next to the executable (frozen) or project root."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent
+def get_config_dir() -> Path:
+    """Return OS-standard user config directory (%APPDATA%\\ooxmeta on Windows)."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA")
+        if base:
+            return Path(base) / "ooxmeta"
+        return Path.home() / "AppData" / "Roaming" / "ooxmeta"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "ooxmeta"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "ooxmeta"
+    return Path.home() / ".config" / "ooxmeta"
 
 
 def get_config_path() -> Path:
-    return get_app_dir() / "config.json"
+    return get_config_dir() / "config.json"
+
+
+def get_resource_path(relative_path: str) -> Path:
+    """Resolve bundled asset path for both PyInstaller builds and source runs."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass) / relative_path
+    return Path(__file__).resolve().parent.parent / relative_path
 
 
 def get_desktop_path() -> Path:
@@ -69,6 +85,7 @@ class AppConfig:
     def save(self, path: Path | None = None) -> None:
         target = path or get_config_path()
         try:
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(
                 json.dumps(asdict(self), ensure_ascii=False, indent=2),
                 encoding="utf-8",

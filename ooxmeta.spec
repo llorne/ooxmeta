@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = []
+datas = [("assets/icon.ico", "assets")]
 binaries = []
 hiddenimports = []
 
@@ -33,6 +33,7 @@ exe = EXE(
     a.datas,
     [],
     name="ooxmeta",
+    icon="assets/icon.ico",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

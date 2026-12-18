@@ -1,12 +1,14 @@
+import ctypes
 from datetime import datetime, timedelta
+import os
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog
 import customtkinter as ctk
 
 from . import __app_name__, __version__
-from .config import AppConfig
-from .core import SUPPORTED_EXTS, inspect_file, process_file
+from .config import AppConfig, get_resource_path
+from .core import SUPPORTED_EXTS, inspect_file, parse_local_dt, process_file
 from .i18n import tr
 
 try:
@@ -24,6 +26,7 @@ BG_MAIN = "#16161a"
 BG_CARD = "#1f1f24"
 BG_INPUT = "#26262c"
 BORDER = "#2f2f38"
+BORDER_ERROR = "#e05252"
 TEXT_MAIN = "#e5e7eb"
 TEXT_MUTED = "#9ca3af"
 ACCENT = "#2f6feb"
@@ -57,17 +60,25 @@ else:
 
 class OoxMetaApp(_BaseWindow):
     def __init__(self, initial_files: list[Path] | None = None):
+        if os.name == "nt":
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("llorne.ooxmeta")
+            except Exception:
+                pass
+
         ctk.set_appearance_mode("dark")
         super().__init__()
 
         self.cfg = AppConfig.load()
         self.files: list[Path] = []
         self.selected_index: int | None = None
+        self._validated_entries: list[ctk.CTkEntry] = []
 
         self.title(f"{__app_name__} {__version__}")
         self.geometry("980x690")
         self.minsize(880, 620)
         self.configure(fg_color=BG_MAIN)
+        self._apply_window_icon()
 
         self._init_vars()
         self._build_layout()
@@ -78,6 +89,19 @@ class OoxMetaApp(_BaseWindow):
             self.add_files(initial_files)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _apply_window_icon(self):
+        icon_path = get_resource_path("assets/icon.ico")
+        if os.name == "nt" and icon_path.is_file():
+            def _set_ico():
+                try:
+                    self.iconbitmap(str(icon_path))
+                except Exception:
+                    pass
+
+            _set_ico()
+            # CustomTkinter overrides iconbitmap ~200ms after init; re-apply once after it finishes
+            self.after(250, _set_ico)
 
     def _t(self, key: str, **kwargs) -> str:
         return tr(self.cfg.language, key, **kwargs)
@@ -108,6 +132,28 @@ class OoxMetaApp(_BaseWindow):
         self.var_strip_dates = tk.BooleanVar(value=self.cfg.strip_reset_dates)
         self.var_custom_dir = tk.StringVar(value=self.cfg.custom_output_dir)
         self.var_sync_fs = tk.BooleanVar(value=self.cfg.sync_fs_timestamps)
+
+    def _make_entry(self, parent, textvariable: tk.StringVar, height: int = 28, validated: bool = True) -> ctk.CTkEntry:
+        entry = ctk.CTkEntry(
+            parent,
+            textvariable=textvariable,
+            fg_color=BG_INPUT,
+            border_color=BORDER,
+            border_width=1,
+            height=height,
+        )
+        if validated:
+            self._validated_entries.append(entry)
+            entry.bind("<KeyRelease>", lambda _e, w=entry: w.configure(border_color=BORDER))
+        return entry
+
+    def _clear_validation_highlights(self):
+        for w in self._validated_entries:
+            w.configure(border_color=BORDER)
+
+    def _mark_invalid(self, *widgets: ctk.CTkEntry):
+        for w in widgets:
+            w.configure(border_color=BORDER_ERROR)
 
     def _build_layout(self):
         self.grid_columnconfigure(0, weight=1)
@@ -312,9 +358,7 @@ class OoxMetaApp(_BaseWindow):
 
         self.lbl_author = self._field_label(self.frame_edit)
         self.lbl_author.grid(row=1, column=0, sticky="w", padx=10)
-        self.ent_author = ctk.CTkEntry(
-            self.frame_edit, textvariable=self.var_author, fg_color=BG_INPUT, border_color=BORDER, height=30
-        )
+        self.ent_author = self._make_entry(self.frame_edit, self.var_author, height=30, validated=False)
         self.ent_author.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 6))
 
         self.chk_same_lmb = ctk.CTkCheckBox(
@@ -334,9 +378,7 @@ class OoxMetaApp(_BaseWindow):
         self.frame_lmb.grid_columnconfigure(0, weight=1)
         self.lbl_lmb_input = self._field_label(self.frame_lmb)
         self.lbl_lmb_input.grid(row=0, column=0, sticky="w")
-        self.ent_lmb = ctk.CTkEntry(
-            self.frame_lmb, textvariable=self.var_lmb, fg_color=BG_INPUT, border_color=BORDER, height=30
-        )
+        self.ent_lmb = self._make_entry(self.frame_lmb, self.var_lmb, height=30, validated=False)
         self.ent_lmb.grid(row=1, column=0, sticky="ew", pady=(2, 4))
 
         # Dates
@@ -368,16 +410,20 @@ class OoxMetaApp(_BaseWindow):
         days_row = ctk.CTkFrame(self.frame_date_rand, fg_color="transparent")
         days_row.grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=(2, 6))
         days_row.grid_columnconfigure((0, 2), weight=1)
-        ctk.CTkEntry(days_row, textvariable=self.var_days_min, fg_color=BG_INPUT, border_color=BORDER, height=28).grid(row=0, column=0, sticky="ew")
+        self.ent_days_min = self._make_entry(days_row, self.var_days_min, height=28)
+        self.ent_days_min.grid(row=0, column=0, sticky="ew")
         ctk.CTkLabel(days_row, text=" - ", text_color=TEXT_MUTED).grid(row=0, column=1)
-        ctk.CTkEntry(days_row, textvariable=self.var_days_max, fg_color=BG_INPUT, border_color=BORDER, height=28).grid(row=0, column=2, sticky="ew")
+        self.ent_days_max = self._make_entry(days_row, self.var_days_max, height=28)
+        self.ent_days_max.grid(row=0, column=2, sticky="ew")
 
         hours_row = ctk.CTkFrame(self.frame_date_rand, fg_color="transparent")
         hours_row.grid(row=1, column=1, sticky="ew", padx=(6, 0), pady=(2, 6))
         hours_row.grid_columnconfigure((0, 2), weight=1)
-        ctk.CTkEntry(hours_row, textvariable=self.var_hour_start, fg_color=BG_INPUT, border_color=BORDER, height=28).grid(row=0, column=0, sticky="ew")
+        self.ent_hour_start = self._make_entry(hours_row, self.var_hour_start, height=28)
+        self.ent_hour_start.grid(row=0, column=0, sticky="ew")
         ctk.CTkLabel(hours_row, text=" - ", text_color=TEXT_MUTED).grid(row=0, column=1)
-        ctk.CTkEntry(hours_row, textvariable=self.var_hour_end, fg_color=BG_INPUT, border_color=BORDER, height=28).grid(row=0, column=2, sticky="ew")
+        self.ent_hour_end = self._make_entry(hours_row, self.var_hour_end, height=28)
+        self.ent_hour_end.grid(row=0, column=2, sticky="ew")
 
         self.chk_near_now = ctk.CTkCheckBox(
             self.frame_date_rand,
@@ -400,8 +446,10 @@ class OoxMetaApp(_BaseWindow):
         self.lbl_man_modified = self._field_label(self.frame_date_man)
         self.lbl_man_modified.grid(row=0, column=1, sticky="w", padx=(6, 0))
 
-        ctk.CTkEntry(self.frame_date_man, textvariable=self.var_man_created, fg_color=BG_INPUT, border_color=BORDER, height=28).grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=(2, 4))
-        ctk.CTkEntry(self.frame_date_man, textvariable=self.var_man_modified, fg_color=BG_INPUT, border_color=BORDER, height=28).grid(row=1, column=1, sticky="ew", padx=(6, 0), pady=(2, 4))
+        self.ent_man_created = self._make_entry(self.frame_date_man, self.var_man_created, height=28)
+        self.ent_man_created.grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=(2, 4))
+        self.ent_man_modified = self._make_entry(self.frame_date_man, self.var_man_modified, height=28)
+        self.ent_man_modified.grid(row=1, column=1, sticky="ew", padx=(6, 0), pady=(2, 4))
 
         # Effort / Edit History
         self.lbl_sec_effort = self._section_label(self.frame_edit)
@@ -426,8 +474,10 @@ class OoxMetaApp(_BaseWindow):
         self.lbl_minutes.grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.lbl_rev_count = self._field_label(self.frame_time_man)
         self.lbl_rev_count.grid(row=0, column=1, sticky="w", padx=(6, 0))
-        ctk.CTkEntry(self.frame_time_man, textvariable=self.var_man_minutes, fg_color=BG_INPUT, border_color=BORDER, height=28).grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=(2, 6))
-        ctk.CTkEntry(self.frame_time_man, textvariable=self.var_man_revisions, fg_color=BG_INPUT, border_color=BORDER, height=28).grid(row=1, column=1, sticky="ew", padx=(6, 0), pady=(2, 6))
+        self.ent_man_minutes = self._make_entry(self.frame_time_man, self.var_man_minutes, height=28)
+        self.ent_man_minutes.grid(row=1, column=0, sticky="ew", padx=(0, 6), pady=(2, 6))
+        self.ent_man_revisions = self._make_entry(self.frame_time_man, self.var_man_revisions, height=28)
+        self.ent_man_revisions.grid(row=1, column=1, sticky="ew", padx=(6, 0), pady=(2, 6))
 
         self.chk_rsid = ctk.CTkCheckBox(
             self.frame_edit, text="", variable=self.var_rsid, font=(FONT_FAMILY, 12),
@@ -491,9 +541,8 @@ class OoxMetaApp(_BaseWindow):
 
         self.frame_custom_dir = ctk.CTkFrame(self.frame_output, fg_color="transparent")
         self.frame_custom_dir.grid_columnconfigure(0, weight=1)
-        ctk.CTkEntry(
-            self.frame_custom_dir, textvariable=self.var_custom_dir, fg_color=BG_INPUT, border_color=BORDER, height=28
-        ).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.ent_custom_dir = self._make_entry(self.frame_custom_dir, self.var_custom_dir, height=28)
+        self.ent_custom_dir.grid(row=0, column=0, sticky="ew", padx=(0, 6))
         self.btn_browse = ctk.CTkButton(
             self.frame_custom_dir, text="", width=80, height=28, fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER,
             font=(FONT_FAMILY, 12), command=self._on_browse_dir,
@@ -590,6 +639,7 @@ class OoxMetaApp(_BaseWindow):
         self._refresh_inspector()
 
     def _sync_visibility(self):
+        self._clear_validation_highlights()
         if self.cfg.mode == "edit":
             self.frame_strip.grid_forget()
             self.frame_edit.grid(row=0, column=0, sticky="ew")
@@ -627,12 +677,12 @@ class OoxMetaApp(_BaseWindow):
     def _on_lang_change(self, val: str):
         self.cfg.language = val.lower()
         self._apply_language()
-        self._save_config()
+        self._save_config_safe()
 
     def _on_mode_change(self, val: str):
         self.cfg.mode = "edit" if val == self._t("mode_edit") else "strip"
         self._sync_visibility()
-        self._save_config()
+        self._save_config_safe()
 
     def _on_date_mode_change(self, val: str):
         self.cfg.date_mode = "random" if val == self._t("date_random") else "manual"
@@ -651,6 +701,7 @@ class OoxMetaApp(_BaseWindow):
         chosen = filedialog.askdirectory(title=self._t("dlg_select_dir"))
         if chosen:
             self.var_custom_dir.set(chosen)
+            self.ent_custom_dir.configure(border_color=BORDER)
 
     def _on_add_files(self):
         paths = filedialog.askopenfilenames(
@@ -749,31 +800,155 @@ class OoxMetaApp(_BaseWindow):
 
         self.txt_inspector.configure(state="disabled")
 
-    def _collect_config(self) -> AppConfig:
+    @staticmethod
+    def _parse_int(raw: str) -> int | None:
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            return int(s)
+        except ValueError:
+            return None
+
+    def _validate_and_collect(self) -> tuple[AppConfig | None, list[str]]:
+        self._clear_validation_highlights()
+        errors: list[str] = []
+
+        days_min = self.cfg.days_ago_min
+        days_max = self.cfg.days_ago_max
+        hour_start = self.cfg.hour_start
+        hour_end = self.cfg.hour_end
+        man_minutes = self.cfg.manual_minutes
+        man_revisions = self.cfg.manual_revisions
+        man_created = self.var_man_created.get().strip()
+        man_modified = self.var_man_modified.get().strip()
+        custom_dir = self.var_custom_dir.get().strip()
+
+        if self.cfg.mode == "edit":
+            if self.cfg.date_mode == "random":
+                d_min = self._parse_int(self.var_days_min.get())
+                d_max = self._parse_int(self.var_days_max.get())
+                days_ok = True
+                if d_min is None or not (0 <= d_min <= 3650):
+                    self._mark_invalid(self.ent_days_min)
+                    days_ok = False
+                if d_max is None or not (0 <= d_max <= 3650):
+                    self._mark_invalid(self.ent_days_max)
+                    days_ok = False
+                if not days_ok:
+                    errors.append(self._t("err_days_int"))
+                elif d_min > d_max:
+                    self._mark_invalid(self.ent_days_min, self.ent_days_max)
+                    errors.append(self._t("err_days_order"))
+                else:
+                    days_min, days_max = d_min, d_max
+
+                h_s = self._parse_int(self.var_hour_start.get())
+                h_e = self._parse_int(self.var_hour_end.get())
+                hours_ok = True
+                if h_s is None or not (0 <= h_s <= 23):
+                    self._mark_invalid(self.ent_hour_start)
+                    hours_ok = False
+                if h_e is None or not (0 <= h_e <= 23):
+                    self._mark_invalid(self.ent_hour_end)
+                    hours_ok = False
+                if not hours_ok:
+                    errors.append(self._t("err_hours_range"))
+                elif h_s > h_e:
+                    self._mark_invalid(self.ent_hour_start, self.ent_hour_end)
+                    errors.append(self._t("err_hours_order"))
+                else:
+                    hour_start, hour_end = h_s, h_e
+            else:
+                c_dt = None
+                m_dt = None
+                try:
+                    c_dt = parse_local_dt(man_created)
+                except ValueError:
+                    self._mark_invalid(self.ent_man_created)
+                    errors.append(self._t("err_created_fmt"))
+                try:
+                    m_dt = parse_local_dt(man_modified)
+                except ValueError:
+                    self._mark_invalid(self.ent_man_modified)
+                    errors.append(self._t("err_modified_fmt"))
+                if c_dt is not None and m_dt is not None and m_dt < c_dt:
+                    self._mark_invalid(self.ent_man_created, self.ent_man_modified)
+                    errors.append(self._t("err_dates_order"))
+
+            if self.cfg.time_mode == "manual":
+                mins = self._parse_int(self.var_man_minutes.get())
+                revs = self._parse_int(self.var_man_revisions.get())
+                if mins is None or mins < 0:
+                    self._mark_invalid(self.ent_man_minutes)
+                    errors.append(self._t("err_minutes"))
+                else:
+                    man_minutes = mins
+                if revs is None or revs < 1:
+                    self._mark_invalid(self.ent_man_revisions)
+                    errors.append(self._t("err_revisions"))
+                else:
+                    man_revisions = revs
+
+        if self.cfg.output_mode == "custom" and not custom_dir:
+            self._mark_invalid(self.ent_custom_dir)
+            errors.append(self._t("err_custom_dir"))
+
+        if errors:
+            return None, errors
+
         self.cfg.author = self.var_author.get().strip()
         self.cfg.sync_last_modified_by = self.var_same_lmb.get()
         self.cfg.last_modified_by = self.var_lmb.get().strip()
-        self.cfg.days_ago_min = int(self.var_days_min.get().strip() or 0)
-        self.cfg.days_ago_max = int(self.var_days_max.get().strip() or 0)
-        self.cfg.hour_start = int(self.var_hour_start.get().strip() or 0)
-        self.cfg.hour_end = int(self.var_hour_end.get().strip() or 23)
+        self.cfg.days_ago_min = days_min
+        self.cfg.days_ago_max = days_max
+        self.cfg.hour_start = hour_start
+        self.cfg.hour_end = hour_end
         self.cfg.modified_near_now = self.var_near_now.get()
-        self.cfg.manual_created = self.var_man_created.get().strip()
-        self.cfg.manual_modified = self.var_man_modified.get().strip()
-        self.cfg.manual_minutes = int(self.var_man_minutes.get().strip() or 0)
-        self.cfg.manual_revisions = int(self.var_man_revisions.get().strip() or 1)
+        self.cfg.manual_created = man_created
+        self.cfg.manual_modified = man_modified
+        self.cfg.manual_minutes = man_minutes
+        self.cfg.manual_revisions = man_revisions
+        self.cfg.patch_word_rsids = self.var_rsid.get()
+        self.cfg.normalize_app_tag = self.var_app_tag.get()
+        self.cfg.strip_reset_dates = self.var_strip_dates.get()
+        self.cfg.custom_output_dir = custom_dir
+        self.cfg.sync_fs_timestamps = self.var_sync_fs.get()
+        return self.cfg, []
+
+    def _save_config_safe(self):
+        """Persist only valid current values without failing on half-typed fields."""
+        self.cfg.author = self.var_author.get().strip()
+        self.cfg.sync_last_modified_by = self.var_same_lmb.get()
+        self.cfg.last_modified_by = self.var_lmb.get().strip()
+        self.cfg.modified_near_now = self.var_near_now.get()
         self.cfg.patch_word_rsids = self.var_rsid.get()
         self.cfg.normalize_app_tag = self.var_app_tag.get()
         self.cfg.strip_reset_dates = self.var_strip_dates.get()
         self.cfg.custom_output_dir = self.var_custom_dir.get().strip()
         self.cfg.sync_fs_timestamps = self.var_sync_fs.get()
-        return self.cfg
 
-    def _save_config(self):
-        try:
-            self._collect_config().save()
-        except Exception:
-            pass
+        d_min = self._parse_int(self.var_days_min.get())
+        d_max = self._parse_int(self.var_days_max.get())
+        if d_min is not None and d_max is not None and 0 <= d_min <= d_max <= 3650:
+            self.cfg.days_ago_min = d_min
+            self.cfg.days_ago_max = d_max
+
+        h_s = self._parse_int(self.var_hour_start.get())
+        h_e = self._parse_int(self.var_hour_end.get())
+        if h_s is not None and h_e is not None and 0 <= h_s <= h_e <= 23:
+            self.cfg.hour_start = h_s
+            self.cfg.hour_end = h_e
+
+        mins = self._parse_int(self.var_man_minutes.get())
+        if mins is not None and mins >= 0:
+            self.cfg.manual_minutes = mins
+
+        revs = self._parse_int(self.var_man_revisions.get())
+        if revs is not None and revs >= 1:
+            self.cfg.manual_revisions = revs
+
+        self.cfg.save()
 
     def _log(self, msg: str):
         self.txt_log.configure(state="normal")
@@ -782,16 +957,17 @@ class OoxMetaApp(_BaseWindow):
         self.txt_log.configure(state="disabled")
 
     def _on_process(self):
+        cfg, errors = self._validate_and_collect()
+        if errors:
+            for err in errors:
+                self._log(self._t("log_val_err", msg=err))
+            return
+
         if not self.files:
             self._log(self._t("log_no_files"))
             return
 
-        try:
-            cfg = self._collect_config()
-            cfg.save()
-        except ValueError as e:
-            self._log(f"[ERROR] Invalid numeric field: {e}")
-            return
+        cfg.save()
 
         ok_count = 0
         err_count = 0
@@ -822,7 +998,7 @@ class OoxMetaApp(_BaseWindow):
         self._refresh_inspector()
 
     def _on_close(self):
-        self._save_config()
+        self._save_config_safe()
         self.destroy()
 
 

@@ -112,7 +112,7 @@ def _format_iso_to_local(iso_str: str) -> str:
         return iso_str
 
 
-def _parse_local_dt(value: str) -> datetime:
+def parse_local_dt(value: str) -> datetime:
     value = value.strip()
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M"):
         try:
@@ -215,19 +215,28 @@ def inspect_file(filepath: Path) -> DocumentMetadata:
 
 def generate_dates(cfg: AppConfig) -> tuple[datetime, datetime]:
     if cfg.date_mode == "manual":
-        created_dt = _parse_local_dt(cfg.manual_created)
-        modified_dt = _parse_local_dt(cfg.manual_modified)
+        created_dt = parse_local_dt(cfg.manual_created)
+        modified_dt = parse_local_dt(cfg.manual_modified)
         if modified_dt < created_dt:
             raise ValueError("Modified date cannot be earlier than Created date.")
         return created_dt, modified_dt
 
+    d_min = int(cfg.days_ago_min)
+    d_max = int(cfg.days_ago_max)
+    h_start = int(cfg.hour_start)
+    h_end = int(cfg.hour_end)
+
+    if d_min < 0 or d_max < 0:
+        raise ValueError("Days ago must be 0 or greater.")
+    if d_min > d_max:
+        raise ValueError("Minimum days ago cannot exceed maximum days ago.")
+    if not (0 <= h_start <= 23) or not (0 <= h_end <= 23):
+        raise ValueError("Hour window values must be between 0 and 23.")
+    if h_start > h_end:
+        raise ValueError("Start hour cannot exceed end hour.")
+
     now_local = datetime.now().astimezone()
     tz = now_local.tzinfo
-
-    d_min = max(0, int(cfg.days_ago_min))
-    d_max = max(d_min, int(cfg.days_ago_max))
-    h_start = max(0, min(23, int(cfg.hour_start)))
-    h_end = max(h_start, min(23, int(cfg.hour_end)))
 
     days_ago = random.randint(d_min, d_max)
     created_day = (now_local - timedelta(days=days_ago)).date()
@@ -319,7 +328,6 @@ def _find_prefix(xml_text: str, ns_uri: str, default_prefix: str) -> str:
     return m.group(1) if m else default_prefix
 
 
-
 def _ensure_root_namespaces(xml_text: str, root_tag: str, required: dict[str, str]) -> str:
     """Ensure namespace declarations exist on the root element (handles child-scoped xmlns like openpyxl)."""
     m = re.search(rf"<{re.escape(root_tag)}(\s[^>]*)?>", xml_text)
@@ -328,7 +336,7 @@ def _ensure_root_namespaces(xml_text: str, root_tag: str, required: dict[str, st
     open_tag = m.group(0)
     additions = []
     for prefix, uri in required.items():
-        if not re.search(rf'xmlns:{re.escape(prefix)}=', open_tag):
+        if not re.search(rf"xmlns:{re.escape(prefix)}=", open_tag):
             additions.append(f' xmlns:{prefix}="{uri}"')
     if not additions:
         return xml_text
@@ -435,6 +443,7 @@ def patch_core_xml_edit(
             xsi: "http://www.w3.org/2001/XMLSchema-instance",
         },
     )
+
     if creator:
         safe_creator = xml_escape(creator)
         xml_text = _upsert_xml_tag(xml_text, f"{dc}:creator", f"<{dc}:creator>{safe_creator}</{dc}:creator>", root_tag)
@@ -472,6 +481,7 @@ def patch_core_xml_strip(raw_bytes: bytes | None, reset_dates: bool, now_utc: st
     dc = _find_prefix(xml_text, "http://purl.org/dc/elements/1.1/", "dc")
     dcterms = _find_prefix(xml_text, "http://purl.org/dc/terms/", "dcterms")
     xsi = _find_prefix(xml_text, "http://www.w3.org/2001/XMLSchema-instance", "xsi")
+
     root_tag = f"{cp}:coreProperties"
     xml_text = _ensure_root_namespaces(
         xml_text,
@@ -652,7 +662,9 @@ def resolve_output_path(src_path: Path, cfg: AppConfig) -> Path:
     if mode == "alongside":
         suffix_tag = "_stripped" if cfg.mode == "strip" else "_edited"
         return src_path.with_name(f"{src_path.stem}{suffix_tag}{src_path.suffix}")
-    if mode == "custom" and cfg.custom_output_dir:
+    if mode == "custom":
+        if not cfg.custom_output_dir.strip():
+            raise ValueError("Custom output folder is not specified.")
         out_dir = Path(cfg.custom_output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         dst = out_dir / src_path.name
@@ -699,8 +711,12 @@ def process_file(src_path: Path, cfg: AppConfig) -> ProcessResult:
 
         if cfg.mode == "edit":
             if cfg.time_mode == "manual":
-                total_minutes = max(0, int(cfg.manual_minutes))
-                revisions = max(1, int(cfg.manual_revisions))
+                total_minutes = int(cfg.manual_minutes)
+                revisions = int(cfg.manual_revisions)
+                if total_minutes < 0:
+                    raise ValueError("Edit time (minutes) must be 0 or greater.")
+                if revisions < 1:
+                    raise ValueError("Revisions count must be 1 or greater.")
             else:
                 total_minutes, revisions = estimate_effort(ext, words, slides, sheets, cells)
 
@@ -747,12 +763,12 @@ def process_file(src_path: Path, cfg: AppConfig) -> ProcessResult:
                 zout.writestr(_make_zipinfo("docProps/core.xml", zip_dt), new_core)
                 if new_app is not None:
                     zout.writestr(_make_zipinfo("docProps/app.xml", zip_dt), new_app)
-
         except Exception:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             raise
 
+    # Replace AFTER source ZipFile is closed so Windows overwrite mode does not hit WinError 5
     try:
         tmp_path.replace(dst_path)
     except Exception:

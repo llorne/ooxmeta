@@ -117,9 +117,11 @@ def parse_local_dt(value: str) -> datetime:
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M"):
         try:
             dt = datetime.strptime(value, fmt)
-            return dt.replace(tzinfo=_local_tz())
         except ValueError:
             continue
+        if not (1980 <= dt.year <= 2099):
+            raise ValueError(f"Year out of supported range (1980-2099): {dt.year}")
+        return dt.replace(tzinfo=_local_tz())
     raise ValueError(f"Invalid datetime format: '{value}'. Expected YYYY-MM-DD HH:MM")
 
 

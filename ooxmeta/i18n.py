@@ -59,6 +59,7 @@ STRINGS = {
         "btn_process": "Process files",
         "btn_process_n": "Process ({n})",
         "log_header": "Log",
+        "btn_open_folder": "Open folder",
         "log_ready": "Ready.",
         "log_no_files": "No files queued.",
         "log_done": "[OK] {name} -> {out} | Created: {c} | Modified: {m} | Rev: {r}{t}",
@@ -79,6 +80,7 @@ STRINGS = {
         "err_minutes": "Edit time must be an integer >= 0.",
         "err_revisions": "Revisions must be an integer >= 1.",
         "err_custom_dir": "Specify a destination folder.",
+        "err_year_range": "Year must be between 1980 and 2099.",
     },
     "ru": {
         "mode_edit": "Правка",
@@ -140,6 +142,7 @@ STRINGS = {
         "btn_process": "Обработать",
         "btn_process_n": "Обработать ({n})",
         "log_header": "Журнал",
+        "btn_open_folder": "Открыть папку",
         "log_ready": "Готово к работе.",
         "log_no_files": "Список файлов пуст.",
         "log_done": "[ОК] {name} -> {out} | Создан: {c} | Изменён: {m} | Рев: {r}{t}",
@@ -160,6 +163,7 @@ STRINGS = {
         "err_minutes": "Время правки должно быть целым числом >= 0.",
         "err_revisions": "Число ревизий должно быть целым числом >= 1.",
         "err_custom_dir": "Укажите папку для сохранения.",
+        "err_year_range": "Год должен быть в диапазоне от 1980 до 2099.",
     },
 }
 

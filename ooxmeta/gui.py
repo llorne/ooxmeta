@@ -2,6 +2,8 @@ import ctypes
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import filedialog
 import customtkinter as ctk
@@ -27,6 +29,9 @@ BG_CARD = "#1f1f24"
 BG_INPUT = "#26262c"
 BORDER = "#2f2f38"
 BORDER_ERROR = "#e05252"
+LOG_OK = "#56b870"
+LOG_ERR = "#e05252"
+LOG_ERR_TEXT = "#e5a3a3"
 TEXT_MAIN = "#e5e7eb"
 TEXT_MUTED = "#9ca3af"
 ACCENT = "#2f6feb"
@@ -72,11 +77,12 @@ class OoxMetaApp(_BaseWindow):
         self.cfg = AppConfig.load()
         self.files: list[Path] = []
         self.selected_index: int | None = None
+        self.last_output_dir: Path | None = None
         self._validated_entries: list[ctk.CTkEntry] = []
 
         self.title(f"{__app_name__} {__version__}")
-        self.geometry("980x690")
-        self.minsize(880, 620)
+        self.geometry("980x760")
+        self.minsize(880, 660)
         self.configure(fg_color=BG_MAIN)
         self._apply_window_icon()
 
@@ -214,7 +220,7 @@ class OoxMetaApp(_BaseWindow):
 
         # Main two-column workspace
         main = ctk.CTkFrame(self, fg_color="transparent")
-        main.grid(row=1, column=0, sticky="nsew", padx=16, pady=(14, 10))
+        main.grid(row=1, column=0, sticky="nsew", padx=16, pady=(12, 8))
         main.grid_columnconfigure(0, weight=5, uniform="col")
         main.grid_columnconfigure(1, weight=6, uniform="col")
         main.grid_rowconfigure(0, weight=1)
@@ -224,15 +230,34 @@ class OoxMetaApp(_BaseWindow):
 
         # Bottom log panel
         log_card = ctk.CTkFrame(self, fg_color=BG_CARD, corner_radius=8, border_width=1, border_color=BORDER)
-        log_card.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 14))
+        log_card.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 12))
         log_card.grid_columnconfigure(0, weight=1)
 
-        self.lbl_log_hdr = ctk.CTkLabel(log_card, text="", font=(FONT_FAMILY, 11, "bold"), text_color=TEXT_MUTED)
-        self.lbl_log_hdr.grid(row=0, column=0, sticky="w", padx=12, pady=(6, 2))
+        log_hdr_row = ctk.CTkFrame(log_card, fg_color="transparent")
+        log_hdr_row.grid(row=0, column=0, sticky="ew", padx=12, pady=(6, 3))
+        log_hdr_row.grid_columnconfigure(0, weight=1)
+
+        self.lbl_log_hdr = ctk.CTkLabel(log_hdr_row, text="", font=(FONT_FAMILY, 11, "bold"), text_color=TEXT_MUTED)
+        self.lbl_log_hdr.grid(row=0, column=0, sticky="w")
+
+        self.btn_open_folder = ctk.CTkButton(
+            log_hdr_row,
+            text="",
+            width=96,
+            height=22,
+            fg_color=BTN_SEC,
+            hover_color=BTN_SEC_HOVER,
+            text_color=TEXT_MUTED,
+            font=(FONT_FAMILY, 11),
+            corner_radius=5,
+            state="disabled",
+            command=self._on_open_folder,
+        )
+        self.btn_open_folder.grid(row=0, column=1, sticky="e")
 
         self.txt_log = ctk.CTkTextbox(
             log_card,
-            height=84,
+            height=80,
             fg_color=BG_INPUT,
             text_color=TEXT_MAIN,
             font=(FONT_MONO, 11),
@@ -241,6 +266,10 @@ class OoxMetaApp(_BaseWindow):
             state="disabled",
         )
         self.txt_log.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 10))
+        self.txt_log._textbox.tag_config("ok", foreground=LOG_OK)
+        self.txt_log._textbox.tag_config("err", foreground=LOG_ERR)
+        self.txt_log._textbox.tag_config("err_text", foreground=LOG_ERR_TEXT)
+        self.txt_log._textbox.tag_config("muted", foreground=TEXT_MUTED)
 
     def _build_left_column(self, parent):
         left = ctk.CTkFrame(parent, fg_color="transparent")
@@ -306,6 +335,7 @@ class OoxMetaApp(_BaseWindow):
         )
         self.listbox.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
         self.listbox.bind("<<ListboxSelect>>", self._on_file_select)
+        self.listbox.bind("<Delete>", lambda _e: self._on_remove_selected())
 
         if self.dnd_enabled and DND_FILES is not None:
             for widget in (files_card, list_wrap, self.listbox):
@@ -354,12 +384,12 @@ class OoxMetaApp(_BaseWindow):
 
         # Identity
         self.lbl_sec_id = self._section_label(self.frame_edit)
-        self.lbl_sec_id.grid(row=0, column=0, sticky="w", padx=10, pady=(6, 4))
+        self.lbl_sec_id.grid(row=0, column=0, sticky="w", padx=10, pady=(4, 2))
 
         self.lbl_author = self._field_label(self.frame_edit)
         self.lbl_author.grid(row=1, column=0, sticky="w", padx=10)
-        self.ent_author = self._make_entry(self.frame_edit, self.var_author, height=30, validated=False)
-        self.ent_author.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 6))
+        self.ent_author = self._make_entry(self.frame_edit, self.var_author, height=28, validated=False)
+        self.ent_author.grid(row=2, column=0, sticky="ew", padx=10, pady=(1, 4))
 
         self.chk_same_lmb = ctk.CTkCheckBox(
             self.frame_edit,
@@ -372,7 +402,7 @@ class OoxMetaApp(_BaseWindow):
             fg_color=ACCENT,
             hover_color=ACCENT_HOVER,
         )
-        self.chk_same_lmb.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 6))
+        self.chk_same_lmb.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 2))
 
         self.frame_lmb = ctk.CTkFrame(self.frame_edit, fg_color="transparent")
         self.frame_lmb.grid_columnconfigure(0, weight=1)
@@ -383,7 +413,7 @@ class OoxMetaApp(_BaseWindow):
 
         # Dates
         self.lbl_sec_dates = self._section_label(self.frame_edit)
-        self.lbl_sec_dates.grid(row=5, column=0, sticky="w", padx=10, pady=(10, 4))
+        self.lbl_sec_dates.grid(row=5, column=0, sticky="w", padx=10, pady=(8, 2))
 
         self.seg_date_mode = ctk.CTkSegmentedButton(
             self.frame_edit,
@@ -394,9 +424,9 @@ class OoxMetaApp(_BaseWindow):
             selected_hover_color=ACCENT_HOVER,
             unselected_color=BG_INPUT,
             font=(FONT_FAMILY, 12),
-            height=28,
+            height=26,
         )
-        self.seg_date_mode.grid(row=6, column=0, sticky="ew", padx=10, pady=(0, 8))
+        self.seg_date_mode.grid(row=6, column=0, sticky="ew", padx=10, pady=(0, 5))
 
         # Random dates sub-panel
         self.frame_date_rand = ctk.CTkFrame(self.frame_edit, fg_color="transparent")
@@ -453,7 +483,7 @@ class OoxMetaApp(_BaseWindow):
 
         # Effort / Edit History
         self.lbl_sec_effort = self._section_label(self.frame_edit)
-        self.lbl_sec_effort.grid(row=8, column=0, sticky="w", padx=10, pady=(10, 4))
+        self.lbl_sec_effort.grid(row=8, column=0, sticky="w", padx=10, pady=(8, 2))
 
         self.seg_time_mode = ctk.CTkSegmentedButton(
             self.frame_edit,
@@ -464,9 +494,9 @@ class OoxMetaApp(_BaseWindow):
             selected_hover_color=ACCENT_HOVER,
             unselected_color=BG_INPUT,
             font=(FONT_FAMILY, 12),
-            height=28,
+            height=26,
         )
-        self.seg_time_mode.grid(row=9, column=0, sticky="ew", padx=10, pady=(0, 8))
+        self.seg_time_mode.grid(row=9, column=0, sticky="ew", padx=10, pady=(0, 5))
 
         self.frame_time_man = ctk.CTkFrame(self.frame_edit, fg_color="transparent")
         self.frame_time_man.grid_columnconfigure((0, 1), weight=1)
@@ -517,11 +547,11 @@ class OoxMetaApp(_BaseWindow):
 
         # --- OUTPUT SECTION (ALWAYS VISIBLE) ---
         self.frame_output = ctk.CTkFrame(self.scroll_settings, fg_color="transparent")
-        self.frame_output.grid(row=2, column=0, sticky="ew", pady=(10, 6))
+        self.frame_output.grid(row=2, column=0, sticky="ew", pady=(6, 4))
         self.frame_output.grid_columnconfigure(0, weight=1)
 
         self.lbl_sec_out = self._section_label(self.frame_output)
-        self.lbl_sec_out.grid(row=0, column=0, sticky="w", padx=10, pady=(4, 4))
+        self.lbl_sec_out.grid(row=0, column=0, sticky="w", padx=10, pady=(2, 2))
 
         self.lbl_dest = self._field_label(self.frame_output)
         self.lbl_dest.grid(row=1, column=0, sticky="w", padx=10)
@@ -535,9 +565,9 @@ class OoxMetaApp(_BaseWindow):
             button_hover_color=BTN_SEC_HOVER,
             dropdown_fg_color=BG_CARD,
             font=(FONT_FAMILY, 12),
-            height=30,
+            height=28,
         )
-        self.cmb_output.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 6))
+        self.cmb_output.grid(row=2, column=0, sticky="ew", padx=10, pady=(1, 4))
 
         self.frame_custom_dir = ctk.CTkFrame(self.frame_output, fg_color="transparent")
         self.frame_custom_dir.grid_columnconfigure(0, weight=1)
@@ -592,6 +622,7 @@ class OoxMetaApp(_BaseWindow):
         )
         self.lbl_insp_hdr.configure(text=self._t("inspector_header"))
         self.lbl_log_hdr.configure(text=self._t("log_header"))
+        self.btn_open_folder.configure(text=self._t("btn_open_folder"))
 
         mode_vals = [self._t("mode_edit"), self._t("mode_strip")]
         self.seg_mode.configure(values=mode_vals)
@@ -671,8 +702,20 @@ class OoxMetaApp(_BaseWindow):
 
     def _update_process_btn(self):
         n = len(self.files)
-        text = self._t("btn_process_n", n=n) if n > 0 else self._t("btn_process")
-        self.btn_process.configure(text=text)
+        if n > 0:
+            self.btn_process.configure(
+                text=self._t("btn_process_n", n=n),
+                state="normal",
+                fg_color=ACCENT,
+                text_color="#ffffff",
+            )
+        else:
+            self.btn_process.configure(
+                text=self._t("btn_process"),
+                state="disabled",
+                fg_color=BTN_SEC,
+                text_color=TEXT_MUTED,
+            )
 
     def _on_lang_change(self, val: str):
         self.cfg.language = val.lower()
@@ -864,14 +907,18 @@ class OoxMetaApp(_BaseWindow):
                 m_dt = None
                 try:
                     c_dt = parse_local_dt(man_created)
-                except ValueError:
+                except ValueError as e:
                     self._mark_invalid(self.ent_man_created)
-                    errors.append(self._t("err_created_fmt"))
+                    msg = self._t("err_year_range") if "1980-2099" in str(e) else self._t("err_created_fmt")
+                    if msg not in errors:
+                        errors.append(msg)
                 try:
                     m_dt = parse_local_dt(man_modified)
-                except ValueError:
+                except ValueError as e:
                     self._mark_invalid(self.ent_man_modified)
-                    errors.append(self._t("err_modified_fmt"))
+                    msg = self._t("err_year_range") if "1980-2099" in str(e) else self._t("err_modified_fmt")
+                    if msg not in errors:
+                        errors.append(msg)
                 if c_dt is not None and m_dt is not None and m_dt < c_dt:
                     self._mark_invalid(self.ent_man_created, self.ent_man_modified)
                     errors.append(self._t("err_dates_order"))
@@ -950,21 +997,50 @@ class OoxMetaApp(_BaseWindow):
 
         self.cfg.save()
 
-    def _log(self, msg: str):
+    def _log(self, msg: str, level: str | None = None):
         self.txt_log.configure(state="normal")
-        self.txt_log.insert(tk.END, msg + "\n")
+        tb = self.txt_log._textbox
+        if level is None:
+            if msg.startswith(("[OK]", "[ОК]", "[STRIPPED]", "[ОЧИЩЕНО]")):
+                level = "ok"
+            elif msg.startswith(("[ERROR]", "[ОШИБКА]", "[VALIDATION]", "[ПРОВЕРКА]")):
+                level = "err"
+
+        if level in ("ok", "err") and msg.startswith("[") and "]" in msg:
+            end_idx = msg.index("]") + 1
+            tb.insert(tk.END, msg[:end_idx], (level,))
+            rest_tags = ("err_text",) if level == "err" else ()
+            tb.insert(tk.END, msg[end_idx:] + "\n", rest_tags)
+        elif level == "muted":
+            tb.insert(tk.END, msg + "\n", ("muted",))
+        else:
+            tb.insert(tk.END, msg + "\n")
+
         self.txt_log.see(tk.END)
         self.txt_log.configure(state="disabled")
+
+    def _on_open_folder(self):
+        if not self.last_output_dir or not self.last_output_dir.exists():
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(str(self.last_output_dir))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(self.last_output_dir)])
+            else:
+                subprocess.Popen(["xdg-open", str(self.last_output_dir)])
+        except Exception as e:
+            self._log(f"[ERROR] {e}", level="err")
 
     def _on_process(self):
         cfg, errors = self._validate_and_collect()
         if errors:
             for err in errors:
-                self._log(self._t("log_val_err", msg=err))
+                self._log(self._t("log_val_err", msg=err), level="err")
             return
 
         if not self.files:
-            self._log(self._t("log_no_files"))
+            self._log(self._t("log_no_files"), level="muted")
             return
 
         cfg.save()
@@ -975,8 +1051,10 @@ class OoxMetaApp(_BaseWindow):
             try:
                 res = process_file(p, cfg)
                 ok_count += 1
+                self.last_output_dir = res.output.parent
+                self.btn_open_folder.configure(state="normal", text_color=TEXT_MAIN)
                 if res.mode == "strip":
-                    self._log(self._t("log_stripped", name=p.name, out=res.output))
+                    self._log(self._t("log_stripped", name=p.name, out=res.output), level="ok")
                 else:
                     t_part = f" | {res.total_minutes} min" if res.total_minutes is not None else ""
                     self._log(
@@ -988,13 +1066,14 @@ class OoxMetaApp(_BaseWindow):
                             m=res.modified_local,
                             r=res.revisions,
                             t=t_part,
-                        )
+                        ),
+                        level="ok",
                     )
             except Exception as e:
                 err_count += 1
-                self._log(self._t("log_err", name=p.name, err=e))
+                self._log(self._t("log_err", name=p.name, err=e), level="err")
 
-        self._log(self._t("log_summary", ok=ok_count, err=err_count))
+        self._log(self._t("log_summary", ok=ok_count, err=err_count), level="muted")
         self._refresh_inspector()
 
     def _on_close(self):

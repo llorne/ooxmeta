@@ -252,6 +252,22 @@ class TestOoxMetaCore(unittest.TestCase):
             generate_dates(AppConfig(date_mode="random", days_ago_min=5, days_ago_max=2))
         with self.assertRaises(ValueError):
             generate_dates(AppConfig(date_mode="random", days_ago_min=-1, days_ago_max=2))
+        with self.assertRaises(ValueError):
+            generate_dates(
+                AppConfig(
+                    date_mode="manual",
+                    manual_created="1111-05-01 12:00",
+                    manual_modified="2026-12-10 12:00",
+                )
+            )
+        with self.assertRaises(ValueError):
+            generate_dates(
+                AppConfig(
+                    date_mode="manual",
+                    manual_created="2026-12-10 12:00",
+                    manual_modified="2150-01-01 12:00",
+                )
+            )
 
     def test_config_save_and_load_in_nested_dir(self):
         cfg_file = self.base / "nested" / "ooxmeta" / "config.json"

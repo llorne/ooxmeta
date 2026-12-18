@@ -1,0 +1,249 @@
+from pathlib import Path
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+
+from ooxmeta.config import AppConfig
+from ooxmeta.core import inspect_file, process_file
+
+
+REALISTIC_SETTINGS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+            xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"
+            xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"
+            mc:Ignorable="w14 w15">
+  <w:rsids>
+    <w:rsidRoot w:val="00A1B2C3"/>
+    <w:rsid w:val="00A1B2C3"/>
+  </w:rsids>
+</w:settings>"""
+
+REALISTIC_APP = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
+            xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+  <Template>Normal.dotm</Template>
+  <Company>Acme Corp</Company>
+  <Manager>John Boss</Manager>
+  <TotalTime>0</TotalTime>
+  <Words>0</Words>
+  <Application>Python-docx</Application>
+</Properties>"""
+
+REALISTIC_CORE = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+                   xmlns:dc="http://purl.org/dc/elements/1.1/"
+                   xmlns:dcterms="http://purl.org/dc/terms/"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dc:title>Draft</dc:title>
+  <dc:creator>Old Author</dc:creator>
+  <cp:lastModifiedBy>Old Author</cp:lastModifiedBy>
+  <cp:revision>1</cp:revision>
+  <dcterms:created xsi:type="dcterms:W3CDTF">2026-01-01T10:00:00Z</dcterms:created>
+  <dcterms:modified xsi:type="dcterms:W3CDTF">2026-01-01T10:00:00Z</dcterms:modified>
+</cp:coreProperties>"""
+
+CONTENT_TYPES_BASE = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+</Types>"""
+
+ROOT_RELS_BASE = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"""
+
+
+class TestOoxMetaCore(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.out_dir = self.base / "out"
+        self.out_dir.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_docx(self, name="sample.docx", words=600) -> Path:
+        p = self.base / name
+        body = " ".join(["word"] * words)
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("[Content_Types].xml", CONTENT_TYPES_BASE)
+            z.writestr("_rels/.rels", ROOT_RELS_BASE)
+            z.writestr(
+                "word/document.xml",
+                f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{body}</w:t></w:r></w:p></w:body></w:document>',
+            )
+            z.writestr("word/settings.xml", REALISTIC_SETTINGS)
+            z.writestr("docProps/core.xml", REALISTIC_CORE)
+            z.writestr("docProps/app.xml", REALISTIC_APP)
+        return p
+
+    def _make_pptx(self, name="slides.pptx", slide_count=8) -> Path:
+        p = self.base / name
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("[Content_Types].xml", CONTENT_TYPES_BASE)
+            z.writestr("_rels/.rels", ROOT_RELS_BASE)
+            for i in range(1, slide_count + 1):
+                z.writestr(
+                    f"ppt/slides/slide{i}.xml",
+                    f'<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide {i} text content here</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+                )
+        return p
+
+    def _make_xlsx(self, name="book.xlsx") -> Path:
+        p = self.base / name
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("[Content_Types].xml", CONTENT_TYPES_BASE)
+            z.writestr("_rels/.rels", ROOT_RELS_BASE)
+            z.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c><c r="B1"><v>99</v></c></row></sheetData></worksheet>',
+            )
+            z.writestr(
+                "docProps/app.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>openpyxl</Application><AppVersion>16.0300</AppVersion></Properties>',
+            )
+        return p
+
+    def test_docx_edit_preserves_namespaces_and_escapes_author(self):
+        src = self._make_docx()
+        cfg = AppConfig(
+            mode="edit",
+            author="A & B <Test>",
+            date_mode="manual",
+            manual_created="2026-12-10 14:15",
+            manual_modified="2026-12-12 18:40",
+            time_mode="auto",
+            output_mode="custom",
+            custom_output_dir=str(self.out_dir),
+        )
+        res = process_file(src, cfg)
+        self.assertTrue(res.output.is_file())
+
+        meta = inspect_file(res.output)
+        self.assertEqual(meta.creator, "A & B <Test>")
+        self.assertEqual(meta.last_modified_by, "A & B <Test>")
+        self.assertEqual(meta.application, "Microsoft Office Word")
+        self.assertGreater(int(meta.total_time), 20)
+        self.assertGreaterEqual(int(meta.revision), 4)
+
+        with zipfile.ZipFile(res.output, "r") as z:
+            self.assertIsNone(z.testzip())
+            settings_xml = z.read("word/settings.xml").decode("utf-8")
+            self.assertIn('mc:Ignorable="w14 w15"', settings_xml)
+            self.assertIn("xmlns:w14=", settings_xml)
+            self.assertGreaterEqual(settings_xml.count("<w:rsid "), 4)
+
+    def test_docx_strip_removes_identifiers(self):
+        src = self._make_docx()
+        cfg = AppConfig(
+            mode="strip",
+            strip_reset_dates=True,
+            output_mode="custom",
+            custom_output_dir=str(self.out_dir),
+        )
+        res = process_file(src, cfg)
+        meta = inspect_file(res.output)
+        self.assertEqual(meta.creator, "")
+        self.assertEqual(meta.last_modified_by, "")
+        self.assertEqual(meta.company, "")
+        self.assertEqual(meta.manager, "")
+        self.assertEqual(meta.title, "")
+        self.assertEqual(meta.total_time, "0")
+        self.assertEqual(meta.revision, "1")
+
+    def test_pptx_without_props_adds_relationships_and_content_types(self):
+        src = self._make_pptx()
+        cfg = AppConfig(
+            mode="edit",
+            author="Jane Doe",
+            date_mode="random",
+            days_ago_min=3,
+            days_ago_max=4,
+            output_mode="custom",
+            custom_output_dir=str(self.out_dir),
+        )
+        res = process_file(src, cfg)
+        meta = inspect_file(res.output)
+        self.assertEqual(meta.creator, "Jane Doe")
+        self.assertEqual(meta.slides, 8)
+        self.assertEqual(meta.application, "Microsoft Office PowerPoint")
+
+        with zipfile.ZipFile(res.output, "r") as z:
+            self.assertIsNone(z.testzip())
+            ct = z.read("[Content_Types].xml").decode("utf-8")
+            rels = z.read("_rels/.rels").decode("utf-8")
+            self.assertIn("/docProps/core.xml", ct)
+            self.assertIn("/docProps/app.xml", ct)
+            self.assertIn("docProps/core.xml", rels)
+            self.assertIn("docProps/app.xml", rels)
+            ET.fromstring(ct.encode("utf-8"))
+            ET.fromstring(rels.encode("utf-8"))
+
+    def test_xlsx_edit_keeps_excel_schema_clean(self):
+        src = self._make_xlsx()
+        cfg = AppConfig(
+            mode="edit",
+            author="Analyst",
+            date_mode="random",
+            output_mode="custom",
+            custom_output_dir=str(self.out_dir),
+        )
+        res = process_file(src, cfg)
+        meta = inspect_file(res.output)
+        self.assertEqual(meta.creator, "Analyst")
+        self.assertEqual(meta.sheets, 1)
+        self.assertEqual(meta.cells, 2)
+        self.assertEqual(meta.application, "Microsoft Excel")
+        self.assertEqual(meta.total_time, "")
+
+    def test_overwrite_mode_atomic(self):
+        src = self._make_docx("inplace.docx")
+        cfg = AppConfig(
+            mode="edit",
+            author="Inplace User",
+            date_mode="random",
+            output_mode="overwrite",
+        )
+        res = process_file(src, cfg)
+        self.assertEqual(res.output.resolve(), src.resolve())
+        meta = inspect_file(src)
+        self.assertEqual(meta.creator, "Inplace User")
+
+
+    def test_child_scoped_namespaces_in_core_xml(self):
+        p = self.base / "child_ns.xlsx"
+        child_ns_core = (
+            '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties">'
+            '<dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">openpyxl</dc:creator>'
+            '<dcterms:created xmlns:dcterms="http://purl.org/dc/terms/" '
+            'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="dcterms:W3CDTF">2026-01-01T00:00:00Z</dcterms:created>'
+            '</cp:coreProperties>'
+        )
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("[Content_Types].xml", CONTENT_TYPES_BASE)
+            z.writestr("_rels/.rels", ROOT_RELS_BASE)
+            z.writestr("docProps/core.xml", child_ns_core)
+            z.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>',
+            )
+
+        cfg = AppConfig(
+            mode="edit",
+            author="Timur",
+            date_mode="random",
+            output_mode="custom",
+            custom_output_dir=str(self.out_dir),
+        )
+        res = process_file(p, cfg)
+        meta = inspect_file(res.output)
+        self.assertEqual(meta.creator, "Timur")
+        self.assertEqual(meta.last_modified_by, "Timur")
+
+
+if __name__ == "__main__":
+    unittest.main()

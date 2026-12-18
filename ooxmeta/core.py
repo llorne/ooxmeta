@@ -748,11 +748,17 @@ def process_file(src_path: Path, cfg: AppConfig) -> ProcessResult:
                 if new_app is not None:
                     zout.writestr(_make_zipinfo("docProps/app.xml", zip_dt), new_app)
 
-            tmp_path.replace(dst_path)
         except Exception:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             raise
+
+    try:
+        tmp_path.replace(dst_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
     fs_synced = False
     if cfg.sync_fs_timestamps and (cfg.mode == "edit" or cfg.strip_reset_dates):

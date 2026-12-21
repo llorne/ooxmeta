@@ -11,6 +11,7 @@ import zipfile
 
 from .config import AppConfig, get_desktop_path
 from .fs_times import get_file_times, set_file_times
+from .i18n import format_short_date, tr
 
 SUPPORTED_EXTS = {".docx", ".pptx", ".xlsx"}
 
@@ -65,6 +66,7 @@ class DocumentMetadata:
     last_modified_by: str = ""
     created: str = ""
     modified: str = ""
+    last_printed: str = ""
     revision: str = ""
     total_time: str = ""
     application: str = ""
@@ -77,6 +79,30 @@ class DocumentMetadata:
     cells: int = 0
     fs_created: str = ""
     fs_modified: str = ""
+    created_dt: datetime | None = None
+    modified_dt: datetime | None = None
+
+
+@dataclass
+class FieldPreview:
+    old_val: str
+    new_val: str
+    changed: bool = False
+    removed: bool = False
+
+
+@dataclass
+class MetadataPreview:
+    creator: FieldPreview
+    last_modified_by: FieldPreview
+    created: FieldPreview
+    modified: FieldPreview
+    total_time: FieldPreview
+    revision: FieldPreview
+    application: FieldPreview
+    company: FieldPreview
+    os_times: FieldPreview
+    has_changes: bool = False
 
 
 @dataclass
@@ -97,9 +123,9 @@ def _local_tz():
     return datetime.now().astimezone().tzinfo
 
 
-def _format_iso_to_local(iso_str: str) -> str:
+def _parse_iso_to_local_dt(iso_str: str) -> datetime | None:
     if not iso_str:
-        return ""
+        return None
     try:
         cleaned = iso_str.strip()
         if cleaned.endswith("Z"):
@@ -107,9 +133,16 @@ def _format_iso_to_local(iso_str: str) -> str:
         dt = datetime.fromisoformat(cleaned)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(_local_tz()).strftime("%Y-%m-%d %H:%M")
+        return dt.astimezone(_local_tz())
     except Exception:
-        return iso_str
+        return None
+
+
+def _format_iso_to_local(iso_str: str) -> str:
+    dt = _parse_iso_to_local_dt(iso_str)
+    if dt is not None:
+        return dt.strftime("%Y-%m-%d %H:%M")
+    return iso_str
 
 
 def parse_local_dt(value: str) -> datetime:
@@ -164,6 +197,25 @@ def _extract_volume(zin: zipfile.ZipFile, ext: str) -> tuple[int, int, int, int]
     return words, slides, sheets, cells
 
 
+def _extract_core_dates(core_bytes: bytes | None) -> tuple[datetime | None, datetime | None]:
+    if not core_bytes:
+        return None, None
+    try:
+        root = ET.fromstring(core_bytes)
+        c_dt = None
+        m_dt = None
+        for el in root:
+            local = el.tag.split("}")[-1]
+            text = (el.text or "").strip()
+            if local == "created":
+                c_dt = _parse_iso_to_local_dt(text)
+            elif local == "modified":
+                m_dt = _parse_iso_to_local_dt(text)
+        return c_dt, m_dt
+    except Exception:
+        return None, None
+
+
 def inspect_file(filepath: Path) -> DocumentMetadata:
     ext = filepath.suffix.lower()
     if ext not in SUPPORTED_EXTS:
@@ -191,8 +243,12 @@ def inspect_file(filepath: Path) -> DocumentMetadata:
                     meta.last_modified_by = text
                 elif local == "created":
                     meta.created = _format_iso_to_local(text)
+                    meta.created_dt = _parse_iso_to_local_dt(text)
                 elif local == "modified":
                     meta.modified = _format_iso_to_local(text)
+                    meta.modified_dt = _parse_iso_to_local_dt(text)
+                elif local == "lastPrinted":
+                    meta.last_printed = _format_iso_to_local(text)
                 elif local == "revision":
                     meta.revision = text
                 elif local == "title":
@@ -215,23 +271,33 @@ def inspect_file(filepath: Path) -> DocumentMetadata:
     return meta
 
 
-def generate_dates(cfg: AppConfig) -> tuple[datetime, datetime]:
+def generate_dates(
+    cfg: AppConfig,
+    original_created: datetime | None = None,
+    original_modified: datetime | None = None,
+) -> tuple[datetime | None, datetime | None]:
+    """
+    Generate target (created_dt, modified_dt) according to cfg.
+    Returns (None, None) when date_mode == "keep" (preserving original timestamps).
+    When keep_original_created is True, returns (original_created, new_modified_dt).
+    """
+    if cfg.date_mode == "keep":
+        return original_created, original_modified
+
     if cfg.date_mode == "manual":
-        created_dt = parse_local_dt(cfg.manual_created)
         modified_dt = parse_local_dt(cfg.manual_modified)
+        if cfg.keep_original_created:
+            if original_created is not None and modified_dt < original_created:
+                raise ValueError("Modified date cannot be earlier than original Created date.")
+            return original_created, modified_dt
+        created_dt = parse_local_dt(cfg.manual_created)
         if modified_dt < created_dt:
             raise ValueError("Modified date cannot be earlier than Created date.")
         return created_dt, modified_dt
 
-    d_min = int(cfg.days_ago_min)
-    d_max = int(cfg.days_ago_max)
+    # Random mode
     h_start = int(cfg.hour_start)
     h_end = int(cfg.hour_end)
-
-    if d_min < 0 or d_max < 0:
-        raise ValueError("Days ago must be 0 or greater.")
-    if d_min > d_max:
-        raise ValueError("Minimum days ago cannot exceed maximum days ago.")
     if not (0 <= h_start <= 23) or not (0 <= h_end <= 23):
         raise ValueError("Hour window values must be between 0 and 23.")
     if h_start > h_end:
@@ -240,30 +306,42 @@ def generate_dates(cfg: AppConfig) -> tuple[datetime, datetime]:
     now_local = datetime.now().astimezone()
     tz = now_local.tzinfo
 
-    days_ago = random.randint(d_min, d_max)
-    created_day = (now_local - timedelta(days=days_ago)).date()
-
-    max_c_hour = h_end
-    if days_ago == 0:
-        max_c_hour = min(h_end, max(0, now_local.hour - 1))
-        min_c_hour = min(h_start, max_c_hour)
+    if cfg.keep_original_created:
+        created_dt = original_created
+        base_created = original_created or (now_local - timedelta(days=3))
     else:
-        min_c_hour = h_start
+        d_min = int(cfg.days_ago_min)
+        d_max = int(cfg.days_ago_max)
+        if d_min < 0 or d_max < 0:
+            raise ValueError("Days ago must be 0 or greater.")
+        if d_min > d_max:
+            raise ValueError("Minimum days ago cannot exceed maximum days ago.")
 
-    c_hour = random.randint(min_c_hour, max_c_hour)
-    c_minute = random.randint(0, 59)
-    c_second = random.randint(0, 59)
-    created_dt = datetime(
-        created_day.year,
-        created_day.month,
-        created_day.day,
-        c_hour,
-        c_minute,
-        c_second,
-        tzinfo=tz,
-    )
-    if created_dt >= now_local:
-        created_dt = now_local - timedelta(minutes=random.randint(45, 180))
+        days_ago = random.randint(d_min, d_max)
+        created_day = (now_local - timedelta(days=days_ago)).date()
+
+        max_c_hour = h_end
+        if days_ago == 0:
+            max_c_hour = min(h_end, max(0, now_local.hour - 1))
+            min_c_hour = min(h_start, max_c_hour)
+        else:
+            min_c_hour = h_start
+
+        c_hour = random.randint(min_c_hour, max_c_hour)
+        c_minute = random.randint(0, 59)
+        c_second = random.randint(0, 59)
+        created_dt = datetime(
+            created_day.year,
+            created_day.month,
+            created_day.day,
+            c_hour,
+            c_minute,
+            c_second,
+            tzinfo=tz,
+        )
+        if created_dt >= now_local:
+            created_dt = now_local - timedelta(minutes=random.randint(45, 180))
+        base_created = created_dt
 
     if cfg.modified_near_now:
         if h_start <= now_local.hour <= h_end:
@@ -271,7 +349,7 @@ def generate_dates(cfg: AppConfig) -> tuple[datetime, datetime]:
             latest_today = now_local - timedelta(minutes=random.randint(6, 20))
             if latest_today <= earliest_today:
                 latest_today = now_local - timedelta(minutes=2)
-            min_bound = max(earliest_today, now_local - timedelta(hours=4), created_dt + timedelta(minutes=10))
+            min_bound = max(earliest_today, now_local - timedelta(hours=4), base_created + timedelta(minutes=10))
             if min_bound >= latest_today:
                 min_bound = min(earliest_today, latest_today - timedelta(minutes=1))
             delta_sec = max(60, int((latest_today - min_bound).total_seconds()))
@@ -291,19 +369,42 @@ def generate_dates(cfg: AppConfig) -> tuple[datetime, datetime]:
                 m_second,
                 tzinfo=tz,
             )
-            if modified_dt <= created_dt:
-                modified_dt = created_dt + timedelta(minutes=random.randint(30, 120))
+            if modified_dt <= base_created:
+                modified_dt = base_created + timedelta(minutes=random.randint(30, 120))
     else:
-        span_seconds = max(300, int((now_local - created_dt).total_seconds()))
+        span_seconds = max(300, int((now_local - base_created).total_seconds()))
         chosen = None
         for _ in range(30):
-            cand = created_dt + timedelta(seconds=random.randint(60, span_seconds))
+            cand = base_created + timedelta(seconds=random.randint(60, span_seconds))
             if h_start <= cand.hour <= h_end and cand <= now_local:
                 chosen = cand
                 break
-        modified_dt = chosen or (created_dt + timedelta(seconds=random.randint(60, span_seconds)))
+        modified_dt = chosen or (base_created + timedelta(seconds=random.randint(60, span_seconds)))
+
+    if original_created is not None and cfg.keep_original_created and modified_dt < original_created:
+        modified_dt = original_created + timedelta(minutes=random.randint(15, 90))
 
     return created_dt, modified_dt
+
+
+def estimate_effort_range(ext: str, words: int, slides: int, sheets: int, cells: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return ((min_minutes, max_minutes), (min_revisions, max_revisions)) for live preview."""
+    if ext == ".docx":
+        lo_m = max(18, int(round(14 + words / 11.5)))
+        hi_m = max(lo_m, int(round(22 + words / 8.5)))
+        lo_r = max(4, int(round(lo_m / 10.5)))
+        hi_r = max(lo_r, int(round(hi_m / 7.5)))
+    elif ext == ".pptx":
+        lo_m = max(20, int(round(max(1, slides) * 8.0 + words / 14.5)))
+        hi_m = max(lo_m, int(round(max(1, slides) * 12.0 + words / 11.0)))
+        lo_r = max(4, int(round(lo_m / 11.0)))
+        hi_r = max(lo_r, int(round(hi_m / 8.0)))
+    else:
+        lo_m = max(15, int(round(max(1, sheets) * 10.0 + cells / 7.0)))
+        hi_m = max(lo_m, int(round(max(1, sheets) * 16.0 + cells / 4.0)))
+        lo_r = max(3, int(round(lo_m / 13.0)))
+        hi_r = max(lo_r, int(round(hi_m / 9.0)))
+    return (lo_m, hi_m), (lo_r, hi_r)
 
 
 def estimate_effort(ext: str, words: int, slides: int, sheets: int, cells: int) -> tuple[int, int]:
@@ -325,13 +426,183 @@ def estimate_effort(ext: str, words: int, slides: int, sheets: int, cells: int) 
     return total_minutes, revisions
 
 
+def preview_metadata_changes(meta: DocumentMetadata, cfg: AppConfig, lang: str = "en") -> MetadataPreview:
+    """Compute an instant, zero-disk-I/O live preview of how `meta` will change under `cfg`."""
+    dash = "\u2014"
+    now_local = datetime.now().astimezone()
+
+    old_comp = " / ".join(x for x in (meta.company, meta.manager) if x)
+    old_os = f"{meta.fs_created or dash}  \u00b7  {meta.fs_modified or dash}"
+    old_time = tr(lang, "unit_min", n=meta.total_time) if meta.total_time else ""
+
+    if cfg.mode == "strip":
+        f_creator = FieldPreview(meta.creator, "", changed=bool(meta.creator), removed=bool(meta.creator))
+        f_lmb = FieldPreview(meta.last_modified_by, "", changed=bool(meta.last_modified_by), removed=bool(meta.last_modified_by))
+
+        if cfg.strip_reset_dates:
+            now_str = now_local.strftime("%Y-%m-%d %H:%M")
+            f_created = FieldPreview(meta.created, now_str, changed=meta.created != now_str)
+            f_modified = FieldPreview(meta.modified, now_str, changed=meta.modified != now_str)
+        else:
+            f_created = FieldPreview(meta.created, meta.created, changed=False)
+            f_modified = FieldPreview(meta.modified, meta.modified, changed=False)
+
+        if meta.total_time:
+            zero_str = tr(lang, "unit_min", n="0")
+            f_time = FieldPreview(old_time, zero_str, changed=meta.total_time != "0")
+        else:
+            f_time = FieldPreview("", "", changed=False)
+
+        f_rev = FieldPreview(meta.revision, "1", changed=meta.revision != "1")
+        f_app = FieldPreview(meta.application, meta.application, changed=False)
+        f_comp = FieldPreview(old_comp, "", changed=bool(old_comp), removed=bool(old_comp))
+
+        if cfg.sync_fs_timestamps and cfg.strip_reset_dates:
+            now_str = now_local.strftime("%Y-%m-%d %H:%M")
+            new_os = f"{now_str}  \u00b7  {now_str}"
+            f_os = FieldPreview(old_os, new_os, changed=old_os != new_os)
+        else:
+            f_os = FieldPreview(old_os, old_os, changed=False)
+
+        any_changed = any(
+            f.changed for f in (f_creator, f_lmb, f_created, f_modified, f_time, f_rev, f_app, f_comp, f_os)
+        )
+        return MetadataPreview(
+            creator=f_creator,
+            last_modified_by=f_lmb,
+            created=f_created,
+            modified=f_modified,
+            total_time=f_time,
+            revision=f_rev,
+            application=f_app,
+            company=f_comp,
+            os_times=f_os,
+            has_changes=any_changed,
+        )
+
+    # ---- EDIT MODE ----
+    new_creator = cfg.author.strip() or meta.creator
+    f_creator = FieldPreview(meta.creator, new_creator, changed=bool(cfg.author.strip()) and new_creator != meta.creator)
+
+    raw_lmb = cfg.author.strip() if cfg.sync_last_modified_by else cfg.last_modified_by.strip()
+    new_lmb = raw_lmb or meta.last_modified_by
+    f_lmb = FieldPreview(meta.last_modified_by, new_lmb, changed=bool(raw_lmb) and new_lmb != meta.last_modified_by)
+
+    # Dates preview
+    os_c_preview = meta.fs_created or dash
+    os_m_preview = meta.fs_modified or dash
+
+    if cfg.date_mode == "keep":
+        f_created = FieldPreview(meta.created, meta.created, changed=False)
+        f_modified = FieldPreview(meta.modified, meta.modified, changed=False)
+    elif cfg.date_mode == "manual":
+        if cfg.keep_original_created:
+            f_created = FieldPreview(meta.created, meta.created, changed=False)
+            os_c_preview = meta.created or meta.fs_created or dash
+        else:
+            try:
+                c_dt = parse_local_dt(cfg.manual_created)
+                c_str = c_dt.strftime("%Y-%m-%d %H:%M")
+                f_created = FieldPreview(meta.created, c_str, changed=c_str != meta.created)
+                os_c_preview = c_str
+            except ValueError:
+                f_created = FieldPreview(meta.created, meta.created, changed=False)
+
+        try:
+            m_dt = parse_local_dt(cfg.manual_modified)
+            m_str = m_dt.strftime("%Y-%m-%d %H:%M")
+            f_modified = FieldPreview(meta.modified, m_str, changed=m_str != meta.modified)
+            os_m_preview = m_str
+        except ValueError:
+            f_modified = FieldPreview(meta.modified, meta.modified, changed=False)
+    else:
+        # Random mode preview
+        h_s, h_e = cfg.hour_start, cfg.hour_end
+        if cfg.keep_original_created:
+            f_created = FieldPreview(meta.created, meta.created, changed=False)
+            os_c_preview = meta.created or meta.fs_created or dash
+        else:
+            d_min = max(0, int(cfg.days_ago_min))
+            d_max = max(d_min, int(cfg.days_ago_max))
+            dt_old = now_local - timedelta(days=d_max)
+            dt_new = now_local - timedelta(days=d_min)
+            if d_min == d_max:
+                c_rng = f"~{format_short_date(dt_old, lang)} ({h_s:02d}\u2013{h_e:02d})"
+            else:
+                c_rng = f"~{format_short_date(dt_old, lang)}\u2013{format_short_date(dt_new, lang)}"
+            f_created = FieldPreview(meta.created, c_rng, changed=True)
+            os_c_preview = c_rng
+
+        if cfg.modified_near_now:
+            m_rng = f"~{tr(lang, 'tl_today')} ({h_s:02d}\u2013{h_e:02d})"
+        else:
+            m_rng = f"~{tr(lang, 'tl_between')} ({h_s:02d}\u2013{h_e:02d})"
+        f_modified = FieldPreview(meta.modified, m_rng, changed=True)
+        os_m_preview = m_rng
+
+    # Edit time & revisions preview
+    if cfg.time_mode == "manual":
+        m_val = max(0, int(cfg.manual_minutes))
+        r_val = max(1, int(cfg.manual_revisions))
+        if meta.ext in (".docx", ".pptx") or meta.total_time:
+            new_t = tr(lang, "unit_min", n=str(m_val))
+            f_time = FieldPreview(old_time, new_t, changed=new_t != old_time)
+        else:
+            f_time = FieldPreview("", "", changed=False)
+        f_rev = FieldPreview(meta.revision, str(r_val), changed=str(r_val) != meta.revision)
+    else:
+        (lo_m, hi_m), (lo_r, hi_r) = estimate_effort_range(meta.ext, meta.words, meta.slides, meta.sheets, meta.cells)
+        if meta.ext in (".docx", ".pptx") or meta.total_time:
+            t_lbl = f"~{lo_m}\u2013{hi_m}" if lo_m != hi_m else f"~{lo_m}"
+            new_t = tr(lang, "unit_min", n=t_lbl)
+            f_time = FieldPreview(old_time, new_t, changed=True)
+        else:
+            f_time = FieldPreview("", "", changed=False)
+        r_lbl = f"~{lo_r}\u2013{hi_r}" if lo_r != hi_r else f"~{lo_r}"
+        f_rev = FieldPreview(meta.revision, r_lbl, changed=True)
+
+    # Application tag preview
+    target_app = APP_NAMES.get(meta.ext, meta.application) if cfg.normalize_app_tag else meta.application
+    f_app = FieldPreview(meta.application, target_app, changed=cfg.normalize_app_tag and target_app != meta.application)
+
+    # Company / Manager preview
+    new_comp_only = cfg.company.strip()
+    if new_comp_only:
+        new_comp = " / ".join(x for x in (new_comp_only, meta.manager) if x)
+        f_comp = FieldPreview(old_comp, new_comp, changed=new_comp != old_comp)
+    else:
+        f_comp = FieldPreview(old_comp, old_comp, changed=False)
+
+    # OS timestamps preview
+    if cfg.sync_fs_timestamps and cfg.date_mode != "keep":
+        new_os = f"{os_c_preview}  \u00b7  {os_m_preview}"
+        f_os = FieldPreview(old_os, new_os, changed=new_os != old_os)
+    else:
+        f_os = FieldPreview(old_os, old_os, changed=False)
+
+    any_changed = any(
+        f.changed for f in (f_creator, f_lmb, f_created, f_modified, f_time, f_rev, f_app, f_comp, f_os)
+    )
+    return MetadataPreview(
+        creator=f_creator,
+        last_modified_by=f_lmb,
+        created=f_created,
+        modified=f_modified,
+        total_time=f_time,
+        revision=f_rev,
+        application=f_app,
+        company=f_comp,
+        os_times=f_os,
+        has_changes=any_changed,
+    )
+
+
 def _find_prefix(xml_text: str, ns_uri: str, default_prefix: str) -> str:
     m = re.search(rf'xmlns:([A-Za-z0-9_.-]+)=["\']{re.escape(ns_uri)}["\']', xml_text)
     return m.group(1) if m else default_prefix
 
 
 def _ensure_root_namespaces(xml_text: str, root_tag: str, required: dict[str, str]) -> str:
-    """Ensure namespace declarations exist on the root element (handles child-scoped xmlns like openpyxl)."""
     m = re.search(rf"<{re.escape(root_tag)}(\s[^>]*)?>", xml_text)
     if not m:
         return xml_text
@@ -369,7 +640,6 @@ def _remove_xml_tag(xml_text: str, full_tag: str) -> str:
 
 
 def _upsert_app_tag_ordered(xml_text: str, prefix: str, local_name: str, value: str) -> str:
-    """Insert or update an element in docProps/app.xml respecting CT_Properties sequence order."""
     full_tag = f"{prefix}{local_name}"
     safe_val = xml_escape(value)
     replacement_xml = f"<{full_tag}>{safe_val}</{full_tag}>"
@@ -423,9 +693,11 @@ def patch_core_xml_edit(
     raw_bytes: bytes | None,
     creator: str,
     last_modified_by: str,
-    created_utc: str,
-    modified_utc: str,
+    created_utc: str | None,
+    modified_utc: str | None,
     revisions: int,
+    title: str = "",
+    clear_last_printed: bool = False,
 ) -> bytes:
     xml_text = raw_bytes.decode("utf-8-sig") if raw_bytes else _default_core_xml()
 
@@ -457,20 +729,28 @@ def patch_core_xml_edit(
             f"<{cp}:lastModifiedBy>{safe_lmb}</{cp}:lastModifiedBy>",
             root_tag,
         )
+    if title:
+        safe_title = xml_escape(title)
+        xml_text = _upsert_xml_tag(xml_text, f"{dc}:title", f"<{dc}:title>{safe_title}</{dc}:title>", root_tag)
+    if clear_last_printed:
+        xml_text = _remove_xml_tag(xml_text, f"{cp}:lastPrinted")
 
     xml_text = _upsert_xml_tag(xml_text, f"{cp}:revision", f"<{cp}:revision>{revisions}</{cp}:revision>", root_tag)
-    xml_text = _upsert_xml_tag(
-        xml_text,
-        f"{dcterms}:created",
-        f'<{dcterms}:created {xsi}:type="{dcterms}:W3CDTF">{created_utc}</{dcterms}:created>',
-        root_tag,
-    )
-    xml_text = _upsert_xml_tag(
-        xml_text,
-        f"{dcterms}:modified",
-        f'<{dcterms}:modified {xsi}:type="{dcterms}:W3CDTF">{modified_utc}</{dcterms}:modified>',
-        root_tag,
-    )
+
+    if created_utc is not None:
+        xml_text = _upsert_xml_tag(
+            xml_text,
+            f"{dcterms}:created",
+            f'<{dcterms}:created {xsi}:type="{dcterms}:W3CDTF">{created_utc}</{dcterms}:created>',
+            root_tag,
+        )
+    if modified_utc is not None:
+        xml_text = _upsert_xml_tag(
+            xml_text,
+            f"{dcterms}:modified",
+            f'<{dcterms}:modified {xsi}:type="{dcterms}:W3CDTF">{modified_utc}</{dcterms}:modified>',
+            root_tag,
+        )
 
     ET.fromstring(xml_text.encode("utf-8"))
     return xml_text.encode("utf-8")
@@ -535,12 +815,16 @@ def patch_app_xml_edit(
     ext: str,
     words: int,
     normalize_app_tag: bool,
+    company: str = "",
 ) -> bytes:
     xml_text = raw_bytes.decode("utf-8-sig") if raw_bytes else _default_app_xml()
 
     ep_uri = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"
     m_pref = re.search(rf'xmlns:([A-Za-z0-9_.-]+)=["\']{re.escape(ep_uri)}["\']', xml_text)
     prefix = f"{m_pref.group(1)}:" if m_pref else ""
+
+    if company:
+        xml_text = _upsert_app_tag_ordered(xml_text, prefix, "Company", company)
 
     if ext in (".docx", ".pptx"):
         xml_text = _upsert_app_tag_ordered(xml_text, prefix, "TotalTime", str(total_minutes))
@@ -577,7 +861,6 @@ def patch_app_xml_strip(raw_bytes: bytes | None) -> bytes:
 
 
 def patch_settings_rsids(raw_bytes: bytes, revisions: int) -> bytes:
-    """Append rsid entries to word/settings.xml without touching namespace declarations."""
     xml_text = raw_bytes.decode("utf-8-sig")
     rsids_match = re.search(r"(<w:rsids\b[^>]*>)(.*?)(</w:rsids>)", xml_text, flags=re.DOTALL)
     if not rsids_match:
@@ -688,19 +971,9 @@ def process_file(src_path: Path, cfg: AppConfig) -> ProcessResult:
         raise ValueError(f"Unsupported format: {ext}")
 
     dst_path = resolve_output_path(src_path, cfg)
-
     now_local = datetime.now().astimezone()
     now_utc = now_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    if cfg.mode == "edit":
-        created_dt, modified_dt = generate_dates(cfg)
-        created_utc = created_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        modified_utc = modified_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        zip_dt = modified_dt
-    else:
-        created_dt = now_local
-        modified_dt = now_local
-        zip_dt = now_local
+    orig_fs_c, orig_fs_m = get_file_times(src_path)
 
     with zipfile.ZipFile(src_path, "r") as zin:
         words, slides, sheets, cells = _extract_volume(zin, ext)
@@ -711,7 +984,26 @@ def process_file(src_path: Path, cfg: AppConfig) -> ProcessResult:
         core_bytes = zin.read("docProps/core.xml") if has_core else None
         app_bytes = zin.read("docProps/app.xml") if has_app else None
 
+        orig_xml_c, orig_xml_m = _extract_core_dates(core_bytes)
+        orig_c_eff = orig_xml_c or orig_fs_c
+        orig_m_eff = orig_xml_m or orig_fs_m
+
         if cfg.mode == "edit":
+            created_dt, modified_dt = generate_dates(cfg, original_created=orig_c_eff, original_modified=orig_m_eff)
+
+            if cfg.date_mode == "keep":
+                created_utc = None
+                modified_utc = None
+                zip_dt = orig_m_eff or now_local
+            else:
+                created_utc = (
+                    None
+                    if cfg.keep_original_created
+                    else (created_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if created_dt else None)
+                )
+                modified_utc = modified_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if modified_dt else None
+                zip_dt = modified_dt or now_local
+
             if cfg.time_mode == "manual":
                 total_minutes = int(cfg.manual_minutes)
                 revisions = int(cfg.manual_revisions)
@@ -724,10 +1016,31 @@ def process_file(src_path: Path, cfg: AppConfig) -> ProcessResult:
 
             creator = cfg.author.strip()
             lmb = creator if cfg.sync_last_modified_by else cfg.last_modified_by.strip()
+            title = cfg.title.strip()
+            company = cfg.company.strip()
 
-            new_core = patch_core_xml_edit(core_bytes, creator, lmb, created_utc, modified_utc, revisions)
-            new_app = patch_app_xml_edit(app_bytes, total_minutes, ext, words, cfg.normalize_app_tag)
+            new_core = patch_core_xml_edit(
+                core_bytes,
+                creator,
+                lmb,
+                created_utc,
+                modified_utc,
+                revisions,
+                title=title,
+                clear_last_printed=cfg.clear_last_printed,
+            )
+            new_app = patch_app_xml_edit(
+                app_bytes,
+                total_minutes,
+                ext,
+                words,
+                cfg.normalize_app_tag,
+                company=company,
+            )
         else:
+            created_dt = now_local if cfg.strip_reset_dates else orig_c_eff
+            modified_dt = now_local if cfg.strip_reset_dates else orig_m_eff
+            zip_dt = modified_dt or now_local
             total_minutes = 0
             revisions = 1
             creator = ""
@@ -770,7 +1083,6 @@ def process_file(src_path: Path, cfg: AppConfig) -> ProcessResult:
                 tmp_path.unlink(missing_ok=True)
             raise
 
-    # Replace AFTER source ZipFile is closed so Windows overwrite mode does not hit WinError 5
     try:
         tmp_path.replace(dst_path)
     except Exception:
@@ -779,8 +1091,16 @@ def process_file(src_path: Path, cfg: AppConfig) -> ProcessResult:
         raise
 
     fs_synced = False
-    if cfg.sync_fs_timestamps and (cfg.mode == "edit" or cfg.strip_reset_dates):
-        fs_synced = set_file_times(dst_path, created_dt, modified_dt)
+    if cfg.sync_fs_timestamps:
+        if cfg.mode == "edit":
+            fs_c = (orig_fs_c or created_dt) if (cfg.date_mode == "keep" or cfg.keep_original_created) else created_dt
+            fs_m = (orig_fs_m or modified_dt) if cfg.date_mode == "keep" else modified_dt
+            if fs_c and fs_m:
+                fs_synced = set_file_times(dst_path, fs_c, fs_m)
+        elif cfg.strip_reset_dates:
+            fs_synced = set_file_times(dst_path, now_local, now_local)
+        elif orig_fs_c and orig_fs_m:
+            fs_synced = set_file_times(dst_path, orig_fs_c, orig_fs_m)
 
     if ext == ".docx":
         vol = f"{words} words"
@@ -789,14 +1109,17 @@ def process_file(src_path: Path, cfg: AppConfig) -> ProcessResult:
     else:
         vol = f"{sheets} sheets, {cells} cells"
 
+    c_disp = created_dt.strftime("%Y-%m-%d %H:%M") if created_dt else "-"
+    m_disp = modified_dt.strftime("%Y-%m-%d %H:%M") if modified_dt else "-"
+
     return ProcessResult(
         source=src_path,
         output=dst_path,
         mode=cfg.mode,
         volume_summary=vol,
         author=creator,
-        created_local=created_dt.strftime("%Y-%m-%d %H:%M") if (cfg.mode == "edit" or cfg.strip_reset_dates) else "-",
-        modified_local=modified_dt.strftime("%Y-%m-%d %H:%M") if (cfg.mode == "edit" or cfg.strip_reset_dates) else "-",
+        created_local=c_disp,
+        modified_local=m_disp,
         total_minutes=total_minutes if ext != ".xlsx" else None,
         revisions=revisions,
         fs_synced=fs_synced,

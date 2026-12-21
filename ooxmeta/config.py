@@ -1,8 +1,80 @@
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
 import sys
+from typing import Any
+
+
+PRESET_FIELDS = (
+    "mode",
+    "author",
+    "sync_last_modified_by",
+    "last_modified_by",
+    "title",
+    "company",
+    "clear_last_printed",
+    "date_mode",
+    "keep_original_created",
+    "days_ago_min",
+    "days_ago_max",
+    "hour_start",
+    "hour_end",
+    "modified_near_now",
+    "manual_created",
+    "manual_modified",
+    "time_mode",
+    "manual_minutes",
+    "manual_revisions",
+    "patch_word_rsids",
+    "normalize_app_tag",
+    "strip_reset_dates",
+    "output_mode",
+    "custom_output_dir",
+    "sync_fs_timestamps",
+)
+
+
+BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
+    "study_3_4d": {
+        "mode": "edit",
+        "date_mode": "random",
+        "keep_original_created": False,
+        "days_ago_min": 3,
+        "days_ago_max": 4,
+        "hour_start": 10,
+        "hour_end": 23,
+        "modified_near_now": True,
+        "time_mode": "auto",
+        "patch_word_rsids": True,
+        "normalize_app_tag": True,
+        "clear_last_printed": True,
+        "output_mode": "desktop",
+        "sync_fs_timestamps": True,
+    },
+    "today": {
+        "mode": "edit",
+        "date_mode": "random",
+        "keep_original_created": False,
+        "days_ago_min": 0,
+        "days_ago_max": 0,
+        "hour_start": 9,
+        "hour_end": 23,
+        "modified_near_now": True,
+        "time_mode": "auto",
+        "patch_word_rsids": True,
+        "normalize_app_tag": True,
+        "clear_last_printed": True,
+        "output_mode": "alongside",
+        "sync_fs_timestamps": True,
+    },
+    "anonymous": {
+        "mode": "strip",
+        "strip_reset_dates": True,
+        "output_mode": "alongside",
+        "sync_fs_timestamps": True,
+    },
+}
 
 
 def get_config_dir() -> Path:
@@ -57,8 +129,14 @@ class AppConfig:
     sync_last_modified_by: bool = True
     last_modified_by: str = ""
 
+    # Optional extra fields
+    title: str = ""
+    company: str = ""
+    clear_last_printed: bool = True
+
     # Date settings
-    date_mode: str = "random"  # "random" | "manual"
+    date_mode: str = "random"  # "random" | "manual" | "keep"
+    keep_original_created: bool = False
     days_ago_min: int = 3
     days_ago_max: int = 4
     hour_start: int = 10
@@ -82,6 +160,18 @@ class AppConfig:
     custom_output_dir: str = ""
     sync_fs_timestamps: bool = True
 
+    # User-defined presets & UI state
+    active_preset: str = ""
+    custom_presets: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def to_preset_dict(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in PRESET_FIELDS}
+
+    def apply_preset_dict(self, data: dict[str, Any]) -> None:
+        for k, v in data.items():
+            if k in PRESET_FIELDS:
+                setattr(self, k, v)
+
     def save(self, path: Path | None = None) -> None:
         target = path or get_config_path()
         try:
@@ -104,6 +194,8 @@ class AppConfig:
                 return cls()
             valid_fields = set(cls.__dataclass_fields__)
             filtered = {k: v for k, v in raw.items() if k in valid_fields}
+            if "custom_presets" in filtered and not isinstance(filtered["custom_presets"], dict):
+                filtered["custom_presets"] = {}
             return cls(**filtered)
         except Exception:
             return cls()

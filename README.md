@@ -1,20 +1,21 @@
 # ooxmeta
 
-Desktop and CLI utility for inspecting, editing, and stripping metadata in Office Open XML files (`.docx`, `.pptx`, `.xlsx`).
+Desktop and CLI tool for inspecting, editing, and stripping metadata in Office Open XML files (`.docx`, `.pptx`, `.xlsx`).
 
-Works directly on the underlying ZIP/XML structure (`docProps/core.xml`, `docProps/app.xml`, `word/settings.xml`) without requiring Microsoft Office. Patches target tags in place so Office namespace declarations and `mc:Ignorable` attributes stay intact.
+Operates directly on the ZIP/XML package (`docProps/core.xml`, `docProps/app.xml`, `word/settings.xml`) without requiring Microsoft Office. Updates target nodes in place so Office namespace declarations and `mc:Ignorable` attributes stay valid.
 
-## What it does
+## Features
 
-- **Inspect**: displays `Creator`, `LastModifiedBy`, `Created`, `Modified`, `TotalTime`, `Revisions`, `Application`, `Company`/`Manager`, document volume, and OS file timestamps.
-- **Edit**: updates author fields, timestamps (random offset within an hour window or exact dates), revision counts, proportional or manual edit time, Word `rsid` entries, and `Application` tags.
-- **Strip**: removes personal and organizational metadata fields, resets revision counter to `1` and `TotalTime` to `0`, with optional date reset.
+- **Real-time Preview & Diff**: inspects `Creator`, `LastModifiedBy`, `Created`, `Modified`, `TotalTime`, `Revisions`, `Application`, `Company`/`Manager`, document volume, and OS file timestamps. Shows live previews as settings change, before/after diffs after processing, and copies any field on click.
+- **Edit**: updates author, optional title/company, last-printed clearing, timestamps (keep original dates, keep only original Created date, multi-scale 7d/30d/1y/5y interactive slider, or manual dates with built-in calendar picker), revisions, proportional or manual edit time, Word `rsid` entries, and `Application` tags.
+- **Strip**: removes personal and organizational metadata fields, resets revisions to `1` and `TotalTime` to `0`, with optional date reset.
+- **Presets**: built-in and custom saved profiles persisted in `%APPDATA%\ooxmeta\config.json` on Windows (`~/.config/ooxmeta/config.json` on Linux).
 - **OS timestamp sync**: aligns Windows file creation and modification times with document metadata via Win32 `SetFileTime` (`os.utime` on POSIX).
-- **UI**: dark interface with EN/RU toggle, drag-and-drop file queue, input validation, and batch processing. Settings are stored in `%APPDATA%\ooxmeta\config.json` on Windows (`~/.config/ooxmeta/config.json` on Linux).
+- **Desktop UI (PySide6)**: native drag-and-drop queue, direct Reveal-in-Explorer on processed files, EN/RU toggle, collapsible activity log, and background batch processing.
 
 ## Installation
 
-### Prebuilt binary (Windows)
+### Windows binary
 Download `ooxmeta.exe` from the [Releases](../../releases) page.
 
 ### From source
@@ -27,16 +28,17 @@ pip install -r requirements.txt
 python main.py
 ```
 
-If `tkinterdnd2` is unavailable on your platform, the app starts normally with the standard file picker.
-
 ## CLI usage
 
 ```bash
 # Inspect metadata
 python main.py --inspect report.docx slides.pptx
 
-# Edit using saved settings with overrides
-python main.py --cli --author "John Doe" --out alongside report.docx
+# Edit while preserving the original Created date
+python main.py --cli --author "John Doe" --keep-created --out alongside report.docx
+
+# Edit metadata without touching any dates
+python main.py --cli --author "John Doe" --keep-dates --out alongside report.docx
 
 # Strip metadata
 python main.py --cli --strip --out-dir ./clean report.docx sheet.xlsx
@@ -48,7 +50,7 @@ python main.py --cli --strip --out-dir ./clean report.docx sheet.xlsx
 build_exe.bat
 ```
 
-Output is written to `dist/ooxmeta.exe`. Pushing a version tag (`v1.1.0`) also triggers `.github/workflows/release.yml` to build and attach the binary to a GitHub Release.
+Output is written to `dist/ooxmeta.exe`. Pushing a version tag (`v1.2.0`) also triggers `.github/workflows/release.yml` to build and attach the binary to a GitHub Release.
 
 ## Tests
 

@@ -1,11 +1,14 @@
+from datetime import datetime
 from pathlib import Path
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 
-from ooxmeta.config import AppConfig, get_config_path
-from ooxmeta.core import generate_dates, inspect_file, process_file
+from ooxmeta import __version__
+from ooxmeta.config import AppConfig, BUILTIN_PRESETS, get_config_path
+from ooxmeta.core import generate_dates, inspect_file, preview_metadata_changes, process_file
+from ooxmeta.i18n import STRINGS, format_file_size, format_short_date, format_volume
 
 
 REALISTIC_SETTINGS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -39,9 +42,10 @@ REALISTIC_CORE = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <dc:title>Draft</dc:title>
   <dc:creator>Old Author</dc:creator>
   <cp:lastModifiedBy>Old Author</cp:lastModifiedBy>
+  <cp:lastPrinted>2026-01-01T12:00:00Z</cp:lastPrinted>
   <cp:revision>1</cp:revision>
-  <dcterms:created xsi:type="dcterms:W3CDTF">2026-01-01T10:00:00Z</dcterms:created>
-  <dcterms:modified xsi:type="dcterms:W3CDTF">2026-01-01T10:00:00Z</dcterms:modified>
+  <dcterms:created xsi:type="dcterms:W3CDTF">2021-09-14T10:21:00Z</dcterms:created>
+  <dcterms:modified xsi:type="dcterms:W3CDTF">2023-05-10T14:00:00Z</dcterms:modified>
 </cp:coreProperties>"""
 
 CONTENT_TYPES_BASE = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -108,11 +112,17 @@ class TestOoxMetaCore(unittest.TestCase):
             )
         return p
 
-    def test_docx_edit_preserves_namespaces_and_escapes_author(self):
+    def test_version_is_1_2_0(self):
+        self.assertEqual(__version__, "1.2.0")
+
+    def test_docx_edit_preserves_namespaces_and_extra_fields(self):
         src = self._make_docx()
         cfg = AppConfig(
             mode="edit",
             author="A & B <Test>",
+            title="Final Report",
+            company="North Lab",
+            clear_last_printed=True,
             date_mode="manual",
             manual_created="2026-12-10 14:15",
             manual_modified="2026-12-12 18:40",
@@ -126,6 +136,9 @@ class TestOoxMetaCore(unittest.TestCase):
         meta = inspect_file(res.output)
         self.assertEqual(meta.creator, "A & B <Test>")
         self.assertEqual(meta.last_modified_by, "A & B <Test>")
+        self.assertEqual(meta.title, "Final Report")
+        self.assertEqual(meta.company, "North Lab")
+        self.assertEqual(meta.last_printed, "")
         self.assertEqual(meta.application, "Microsoft Office Word")
         self.assertGreater(int(meta.total_time), 20)
         self.assertGreaterEqual(int(meta.revision), 4)
@@ -136,6 +149,70 @@ class TestOoxMetaCore(unittest.TestCase):
             self.assertIn('mc:Ignorable="w14 w15"', settings_xml)
             self.assertIn("xmlns:w14=", settings_xml)
             self.assertGreaterEqual(settings_xml.count("<w:rsid "), 4)
+
+    def test_keep_original_created_preserves_created_and_updates_modified(self):
+        src = self._make_docx("keep_created.docx")
+        before = inspect_file(src)
+        cfg = AppConfig(
+            mode="edit",
+            author="New Author",
+            date_mode="manual",
+            keep_original_created=True,
+            manual_modified="2026-12-20 18:30",
+            output_mode="custom",
+            custom_output_dir=str(self.out_dir),
+        )
+        res = process_file(src, cfg)
+        after = inspect_file(res.output)
+        self.assertEqual(after.created, before.created)
+        self.assertEqual(after.modified, "2026-12-20 18:30")
+        self.assertEqual(after.creator, "New Author")
+
+    def test_date_mode_keep_preserves_both_dates(self):
+        src = self._make_docx("keep_both.docx")
+        before = inspect_file(src)
+        cfg = AppConfig(
+            mode="edit",
+            author="Only Author Changed",
+            date_mode="keep",
+            output_mode="custom",
+            custom_output_dir=str(self.out_dir),
+        )
+        res = process_file(src, cfg)
+        after = inspect_file(res.output)
+        self.assertEqual(after.created, before.created)
+        self.assertEqual(after.modified, before.modified)
+        self.assertEqual(after.creator, "Only Author Changed")
+
+    def test_live_preview_reflects_settings(self):
+        src = self._make_docx("preview.docx", words=650)
+        meta = inspect_file(src)
+
+        # Edit with keep_original_created
+        cfg = AppConfig(
+            mode="edit",
+            author="Timur",
+            date_mode="manual",
+            keep_original_created=True,
+            manual_modified="2026-12-21 15:00",
+            time_mode="auto",
+        )
+        pv = preview_metadata_changes(meta, cfg, lang="ru")
+        self.assertTrue(pv.has_changes)
+        self.assertTrue(pv.creator.changed)
+        self.assertEqual(pv.creator.new_val, "Timur")
+        self.assertFalse(pv.created.changed)
+        self.assertTrue(pv.modified.changed)
+        self.assertEqual(pv.modified.new_val, "2026-12-21 15:00")
+        self.assertTrue(pv.total_time.changed)
+        self.assertIn("~", pv.total_time.new_val)
+
+        # Strip mode preview marks creator as removed
+        cfg_strip = AppConfig(mode="strip", strip_reset_dates=False)
+        pv_strip = preview_metadata_changes(meta, cfg_strip, lang="en")
+        self.assertTrue(pv_strip.creator.changed)
+        self.assertTrue(pv_strip.creator.removed)
+        self.assertFalse(pv_strip.created.changed)
 
     def test_docx_strip_removes_identifiers(self):
         src = self._make_docx()
@@ -152,6 +229,7 @@ class TestOoxMetaCore(unittest.TestCase):
         self.assertEqual(meta.company, "")
         self.assertEqual(meta.manager, "")
         self.assertEqual(meta.title, "")
+        self.assertEqual(meta.last_printed, "")
         self.assertEqual(meta.total_time, "0")
         self.assertEqual(meta.revision, "1")
 
@@ -269,15 +347,33 @@ class TestOoxMetaCore(unittest.TestCase):
                 )
             )
 
-    def test_config_save_and_load_in_nested_dir(self):
+    def test_config_presets_and_persistence(self):
         cfg_file = self.base / "nested" / "ooxmeta" / "config.json"
-        cfg = AppConfig(author="Test Author", hour_start=9, hour_end=21)
+        cfg = AppConfig(author="Test Author", company="Lab", keep_original_created=True, hour_start=9, hour_end=21)
+        cfg.custom_presets["Diploma"] = cfg.to_preset_dict()
+        cfg.apply_preset_dict(BUILTIN_PRESETS["anonymous"])
+        self.assertEqual(cfg.mode, "strip")
         cfg.save(cfg_file)
-        self.assertTrue(cfg_file.is_file())
+
         loaded = AppConfig.load(cfg_file)
+        self.assertIn("Diploma", loaded.custom_presets)
+        loaded.apply_preset_dict(loaded.custom_presets["Diploma"])
+        self.assertEqual(loaded.mode, "edit")
         self.assertEqual(loaded.author, "Test Author")
-        self.assertEqual(loaded.hour_start, 9)
+        self.assertTrue(loaded.keep_original_created)
         self.assertEqual(get_config_path().parent.name, "ooxmeta")
+
+    def test_i18n_parity_and_formatting(self):
+        self.assertEqual(set(STRINGS["en"].keys()), set(STRINGS["ru"].keys()))
+        self.assertEqual(format_volume("ru", ".xlsx", 0, 0, 1, 247), "1 лист · 247 ячеек")
+        self.assertEqual(format_volume("ru", ".docx", 21, 0, 0, 0), "21 слово")
+        self.assertEqual(format_volume("ru", ".docx", 22, 0, 0, 0), "22 слова")
+        self.assertEqual(format_volume("ru", ".pptx", 90, 10, 0, 0), "10 слайдов · 90 слов")
+        self.assertEqual(format_volume("en", ".xlsx", 0, 0, 1, 247), "1 sheet · 247 cells")
+        self.assertEqual(format_short_date(datetime(2026, 12, 18, 14, 30), "ru", True), "18 дек, 14:30")
+        self.assertEqual(format_short_date(datetime(2026, 12, 18, 14, 30), "ru", False, True), "18 дек 2026")
+        self.assertEqual(format_short_date(datetime(2026, 12, 18, 14, 30), "en", False), "Dec 18")
+        self.assertEqual(format_file_size(1536), "1.5 KB")
 
 
 if __name__ == "__main__":

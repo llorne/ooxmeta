@@ -38,7 +38,6 @@ def set_file_times(filepath: Path, created_dt: datetime, modified_dt: datetime) 
     FILE_ATTRIBUTE_NORMAL = 0x00000080
 
     def _to_filetime(ts: float) -> wintypes.FILETIME:
-        # Windows FILETIME: 100-nanosecond intervals since 1601-01-01 UTC
         ticks = int((ts + 11644473600) * 10_000_000)
         return wintypes.FILETIME(ticks & 0xFFFFFFFF, ticks >> 32)
 
